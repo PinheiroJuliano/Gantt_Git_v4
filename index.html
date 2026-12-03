@@ -4,19 +4,19 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Gantt Chart - GitLab</title>
+    <title>Gantt &amp; Kanban</title>
     <link rel="icon" type="image/svg+xml" href="favicon.svg">
     <link
         href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap"
         rel="stylesheet">
-    <link rel="stylesheet" href="style.css?v=20260814-milestones">
+    <link rel="stylesheet" href="style.css?v=20261202-kanban">
 </head>
 
 <body>
 
     <header>
         <div class="header-left">
-            <h1>Gantt Chart - GitLab</h1>
+            <h1>Gantt &amp; Kanban</h1>
             <span class="ms-pill" id="msBadge">—</span>
             <!-- SELETOR DE PROJETOS -->
             <div class="proj-selector" id="projectSelectorWrap"></div>
@@ -25,16 +25,16 @@
                 <button class="breadcrumb-back" onclick="exitDrill()">← Voltar</button>
                 <span class="breadcrumb-sep">/</span>
                 <select class="breadcrumb-current breadcrumb-select" id="breadcrumbMilestoneSelect"
-                    onchange="changeDrillMilestone(this.value)" title="Alternar milestone"></select>
+                    onchange="changeDrillMilestone(this.value)" title="Alternar sprint"></select>
                 <button class="btn breadcrumb-edit" id="btnEditDrillMilestone" onclick="editDrillMilestone()" style="display:none">✎ Editar</button>
             </nav>
         </div>
         <div class="header-right">
-            <span id="saveIndicator" style="font-size:10px;color:var(--text3)"></span>
-            <button class="btn" id="btnReload" onclick="loadFromAPI()" style="display:none">↺ Recarregar</button>
             <button class="btn btn-icon" id="btnTheme" onclick="toggleTheme()" title="Alternar tema">◯</button>
             <button class="btn btn-icon" id="btnConfig" onclick="openCfgModal()" title="Configurações">⚙</button>
-            <button class="btn" id="btnMilestones" onclick="openMsModal()">⊞ Milestones</button>
+            <button class="btn" id="btnMilestones" onclick="openMsModal()">⊞ Sprints</button>
+            <button class="btn" onclick="openPhasesModal()">📂 Fases</button>
+            <button class="btn" onclick="openPeriodsModal()">🎯 Milestones</button>
             <!-- USER WIDGET -->
             <div class="user-widget" id="userWidget" style="display:none">
                 <button class="user-avatar" id="userAvatarBtn" onclick="toggleUserDropdown()"
@@ -72,13 +72,21 @@
             <option value="opened">Em aberto</option>
             <option value="closed">Fechadas</option>
         </select>
+        <select id="filterPriority">
+            <option value="">Toda prioridade</option>
+            <option value="Urgente">Urgente</option>
+            <option value="Alta">Alta</option>
+            <option value="Média">Média</option>
+            <option value="Baixa">Baixa</option>
+        </select>
+        <label class="toolbar-label" style="display:flex;align-items:center;gap:4px;font-weight:400">
+            <input type="checkbox" id="filterMine" /> Minhas tasks
+        </label>
         <input type="search" id="filterSearch" name="issueFilterQuery" placeholder="Buscar #ID ou título…"
             autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-form-type="other"
             style="min-width:170px" />
         <button class="btn" onclick="resetFilters()">↺ Resetar</button>
         <span id="filterCount" style="margin-left:auto;font-size:10px;color:var(--text3)"></span>
-        <button class="btn primary" onclick="loadFromAPI()">▶ Carregar</button>
-        <span id="api-status" class="warn">⚠ Configure</span>
     </div>
 
     <!-- TOOLBAR (macro milestones) -->
@@ -88,9 +96,28 @@
         <input type="date" id="macroTo" title="Data final" />
         <button class="btn" onclick="changeMacroWeek(-30)">◀</button>
         <button class="btn" onclick="changeMacroWeek(30)">▶</button>
-        <input type="text" id="macroSearch" placeholder="Buscar milestone…" style="min-width:170px" />
+        <select id="macroPhaseFilter" onchange="onMacroPhaseChange()">
+            <option value="">Toda fase</option>
+        </select>
+        <select id="macroPeriodFilter" onchange="renderMacro()">
+            <option value="">Todo milestone</option>
+        </select>
+        <input type="text" id="macroSearch" placeholder="Buscar sprint…" style="min-width:170px" />
         <button class="btn" onclick="resetMacroFilters()">↺ Resetar</button>
         <span id="macroCount" style="margin-left:auto;font-size:10px;color:var(--text3)"></span>
+    </div>
+
+    <!-- TOOLBAR (burn-up) -->
+    <div class="config-bar" id="burnupToolbar" style="display:none">
+        <label class="toolbar-label">Burn-up</label>
+        <input type="date" id="burnupFrom" title="Data inicial" onchange="renderBurnup()" />
+        <input type="date" id="burnupTo" title="Data final" onchange="renderBurnup()" />
+        <button class="btn" onclick="setBurnupRange(1)">Último mês</button>
+        <button class="btn" onclick="setBurnupRange(3)">Últimos 3 meses</button>
+        <button class="btn" onclick="setBurnupRange(6)">Último semestre</button>
+        <button class="btn" onclick="setBurnupRange(12)">Último ano</button>
+        <button class="btn" onclick="resetBurnupFilters()">↺ Resetar</button>
+        <span id="burnupCount" style="margin-left:auto;font-size:10px;color:var(--text3)"></span>
     </div>
 
     <!-- SUMMARY -->
@@ -147,7 +174,7 @@
             <thead>
                 <tr>
                     <th style="width:32px"></th>
-                    <th style="min-width:280px">Milestone</th>
+                    <th style="min-width:280px">Sprint</th>
                     <th style="width:72px">Início</th>
                     <th style="width:72px">Fim</th>
                     <th style="width:100px">Status</th>
@@ -163,7 +190,7 @@
             </thead>
             <tbody id="macroBody">
                 <tr>
-                    <td colspan="7" class="no-data">Nenhuma milestone cadastrada. Clique em ⊞ Milestones.</td>
+                    <td colspan="7" class="no-data">Nenhuma sprint cadastrada. Clique em ⊞ Sprints.</td>
                 </tr>
             </tbody>
         </table>
@@ -191,7 +218,7 @@
             </thead>
             <tbody id="ganttBody">
                 <tr>
-                    <td colspan="7" class="no-data">Configure a API do GitLab acima.</td>
+                    <td colspan="7" class="no-data">Nenhuma task ainda — crie tasks na view Kanban.</td>
                 </tr>
             </tbody>
         </table>
@@ -209,32 +236,44 @@
         </section>
     </div>
 
-    <!-- =============================================
-     MODAL: Lista de Milestones Internas
-     ============================================= -->
-    <div class="modal-backdrop" id="msModalBackdrop" onclick="closeMsModal()" style="display:none"></div>
-    <div class="modal" id="msModal" style="display:none">
-        <div class="modal-header">
-            <h2 class="modal-title">⊞ Milestones Internas</h2>
-            <button class="modal-close" onclick="closeMsModal()">✕</button>
-        </div>
-        <div class="modal-section" id="msList">
-            <p class="modal-empty" id="msListEmpty">Nenhuma milestone cadastrada ainda.</p>
-        </div>
-        <div class="modal-footer">
-            <span class="form-save-feedback" id="msListSaveFeedback"></span>
-            <button class="btn btn-new-ms" onclick="openMsFormModal(null)">＋ Nova Milestone</button>
+    <!-- KANBAN VIEW -->
+    <div class="wrap" id="kanbanWrap" style="display:none">
+        <div class="kanban-board" id="kanbanBoard"></div>
+    </div>
+
+    <!-- BURN-UP VIEW -->
+    <div class="wrap" id="burnupWrap" style="display:none">
+        <div class="burnup-chart-wrap">
+            <canvas id="burnupCanvas"></canvas>
         </div>
     </div>
 
     <!-- =============================================
-     MODAL: Formulário de Milestone (Nova / Editar)
+     MODAL: Lista de Sprints Internas
+     ============================================= -->
+    <div class="modal-backdrop" id="msModalBackdrop" onclick="closeMsModal()" style="display:none"></div>
+    <div class="modal" id="msModal" style="display:none">
+        <div class="modal-header">
+            <h2 class="modal-title">⊞ Sprints Internas</h2>
+            <button class="modal-close" onclick="closeMsModal()">✕</button>
+        </div>
+        <div class="modal-section" id="msList">
+            <p class="modal-empty" id="msListEmpty">Nenhuma sprint cadastrada ainda.</p>
+        </div>
+        <div class="modal-footer">
+            <span class="form-save-feedback" id="msListSaveFeedback"></span>
+            <button class="btn btn-new-ms" onclick="openMsFormModal(null)">＋ Nova Sprint</button>
+        </div>
+    </div>
+
+    <!-- =============================================
+     MODAL: Formulário de Sprint (Nova / Editar)
      ============================================= -->
     <div class="modal-backdrop modal-backdrop-inner" id="msFormModalBackdrop" onclick="closeMsFormModal()"
         style="display:none"></div>
     <div class="modal modal-form-floating" id="msFormModal" style="display:none">
         <div class="modal-header">
-            <h2 class="modal-title" id="msFormTitle">Nova Milestone</h2>
+            <h2 class="modal-title" id="msFormTitle">Nova Sprint</h2>
             <button class="modal-close" onclick="closeMsFormModal()">✕</button>
         </div>
         <div class="modal-form-section">
@@ -268,6 +307,10 @@
                 </div>
             </div>
             <div class="form-group">
+                <label class="form-label">Milestone</label>
+                <select id="msPeriod"></select>
+            </div>
+            <div class="form-group">
                 <label class="form-label">Issues vinculadas</label>
                 <div class="issue-picker-bar">
                     <input type="text" id="issuePickerSearch" placeholder="Filtrar por #ID ou título…"
@@ -275,7 +318,7 @@
                     <span id="issuePickerCount" class="picker-count">0 selecionadas</span>
                 </div>
                 <div class="issue-picker" id="issuePicker">
-                    <p class="picker-empty">Carregue as issues da API primeiro (botão ▶ Carregar).</p>
+                    <p class="picker-empty">Nenhuma task cadastrada ainda.</p>
                 </div>
             </div>
             <div class="form-group">
@@ -286,7 +329,147 @@
             <div class="form-actions">
                 <span class="form-save-feedback" id="msSaveFeedback"></span>
                 <button class="btn" onclick="closeMsFormModal()">Cancelar</button>
-                <button class="btn primary" id="btnSaveMilestone" onclick="saveMilestone()">Salvar milestone</button>
+                <button class="btn primary" id="btnSaveMilestone" onclick="saveMilestone()">Salvar sprint</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- =============================================
+     MODAL: Colunas do Kanban (configurável por projeto)
+     ============================================= -->
+    <div class="modal-backdrop" id="kanbanColumnsModalBackdrop" onclick="closeKanbanColumnsModal()" style="display:none"></div>
+    <div class="modal" id="kanbanColumnsModal" style="display:none">
+        <div class="modal-header">
+            <h2 class="modal-title">⊟ Colunas do Kanban</h2>
+            <button class="modal-close" onclick="closeKanbanColumnsModal()">✕</button>
+        </div>
+        <div class="modal-section" id="kanbanColumnsList"></div>
+        <div class="modal-footer">
+            <button class="btn btn-new-ms" onclick="addKanbanColumn()">＋ Nova Coluna</button>
+        </div>
+    </div>
+
+    <!-- =============================================
+     MODAL: Tags (cadastro pelo admin, por projeto)
+     ============================================= -->
+    <div class="modal-backdrop" id="tagsModalBackdrop" onclick="closeTagsModal()" style="display:none"></div>
+    <div class="modal" id="tagsModal" style="display:none">
+        <div class="modal-header">
+            <h2 class="modal-title">🏷 Tags</h2>
+            <button class="modal-close" onclick="closeTagsModal()">✕</button>
+        </div>
+        <div class="modal-section" id="tagsList"></div>
+        <div class="modal-footer">
+            <button class="btn btn-new-ms" onclick="addTag()">＋ Nova Tag</button>
+        </div>
+    </div>
+
+    <!-- =============================================
+     MODAL: Fases (nível acima do Milestone)
+     ============================================= -->
+    <div class="modal-backdrop" id="phasesModalBackdrop" onclick="closePhasesModal()" style="display:none"></div>
+    <div class="modal" id="phasesModal" style="display:none">
+        <div class="modal-header">
+            <h2 class="modal-title">📂 Fases</h2>
+            <button class="modal-close" onclick="closePhasesModal()">✕</button>
+        </div>
+        <div class="modal-section" id="phasesList"></div>
+        <div class="modal-footer">
+            <button class="btn btn-new-ms" onclick="addPhase()">＋ Nova Fase</button>
+        </div>
+    </div>
+
+    <!-- =============================================
+     MODAL: Milestones (entre Fase e Sprint)
+     ============================================= -->
+    <div class="modal-backdrop" id="periodsModalBackdrop" onclick="closePeriodsModal()" style="display:none"></div>
+    <div class="modal" id="periodsModal" style="display:none">
+        <div class="modal-header">
+            <h2 class="modal-title">🎯 Milestones</h2>
+            <button class="modal-close" onclick="closePeriodsModal()">✕</button>
+        </div>
+        <div class="modal-section" id="periodsList"></div>
+        <div class="modal-footer">
+            <button class="btn btn-new-ms" onclick="addPeriod()">＋ Novo Milestone</button>
+        </div>
+    </div>
+
+    <!-- =============================================
+     MODAL: Projetos Arquivados (admin)
+     ============================================= -->
+    <div class="modal-backdrop" id="archivedProjectsModalBackdrop" onclick="closeArchivedProjectsModal()" style="display:none"></div>
+    <div class="modal" id="archivedProjectsModal" style="display:none">
+        <div class="modal-header">
+            <h2 class="modal-title">🗄 Projetos Arquivados</h2>
+            <button class="modal-close" onclick="closeArchivedProjectsModal()">✕</button>
+        </div>
+        <div class="modal-section" id="archivedProjectsList"></div>
+    </div>
+
+    <!-- =============================================
+     MODAL: Task do Kanban (Nova / Editar)
+     ============================================= -->
+    <div class="modal-backdrop modal-backdrop-inner" id="taskFormModalBackdrop" onclick="closeTaskFormModal()" style="display:none"></div>
+    <div class="modal modal-form-floating" id="taskFormModal" style="display:none">
+        <div class="modal-header">
+            <h2 class="modal-title" id="taskFormTitle">Nova Task</h2>
+            <button class="modal-close" onclick="closeTaskFormModal()">✕</button>
+        </div>
+        <div class="modal-form-section">
+            <div class="form-group">
+                <label class="form-label">Título *</label>
+                <input type="text" id="taskTitle" placeholder="Ex: Revisar layout do relatório" />
+            </div>
+            <div class="form-group">
+                <label class="form-label">Descrição</label>
+                <textarea id="taskDescription" class="form-textarea" rows="3"></textarea>
+            </div>
+            <div class="form-row">
+                <div class="form-group">
+                    <label class="form-label">Início</label>
+                    <input type="date" id="taskStart" />
+                </div>
+                <div class="form-group">
+                    <label class="form-label">Fim</label>
+                    <input type="date" id="taskEnd" />
+                </div>
+                <div class="form-group" style="flex:0 0 90px">
+                    <label class="form-label">Peso (Fibonacci)</label>
+                    <select id="taskPoints"></select>
+                </div>
+            </div>
+            <div class="form-row">
+                <div class="form-group">
+                    <label class="form-label">Coluna</label>
+                    <select id="taskColumn"></select>
+                </div>
+                <div class="form-group">
+                    <label class="form-label">Sprint vinculada</label>
+                    <select id="taskMilestone"></select>
+                </div>
+            </div>
+            <div class="form-row">
+                <div class="form-group">
+                    <label class="form-label">Prioridade</label>
+                    <select id="taskPriority"></select>
+                </div>
+                <div class="form-group">
+                    <label class="form-label">Impacto</label>
+                    <select id="taskImpact"></select>
+                </div>
+                <div class="form-group">
+                    <label class="form-label">Responsável</label>
+                    <select id="taskAssignee"></select>
+                </div>
+            </div>
+            <div class="form-group">
+                <label class="form-label">Tags</label>
+                <div class="tag-picker" id="taskTagPicker"></div>
+            </div>
+            <div class="form-actions">
+                <button class="btn btn-danger" id="btnDeleteTask" onclick="deleteTaskFromForm()" style="margin-right:auto">✕ Remover</button>
+                <button class="btn" onclick="closeTaskFormModal()">Cancelar</button>
+                <button class="btn primary" onclick="saveTask()">Salvar task</button>
             </div>
         </div>
     </div>
@@ -306,8 +489,9 @@
             <!-- LISTA DE PROJETOS -->
             <div class="modal-cfg-section-title">📁 Projetos</div>
             <div id="cfgProjectList"></div>
-            <div style="margin-top:8px">
+            <div style="margin-top:8px;display:flex;gap:8px">
                 <button class="btn btn-new-ms" onclick="openNewProjectForm()">＋ Novo Projeto</button>
+                <button class="btn" id="btnArchivedProjects" onclick="openArchivedProjectsModal()" style="display:none">🗄 Projetos arquivados</button>
             </div>
 
             <div class="modal-cfg-separator"></div>
@@ -322,28 +506,6 @@
                         <input type="text" id="cfgProjName" placeholder="Ex: EPC, Precatórios…" />
                     </div>
                 </div>
-                <div class="form-row">
-                    <div class="form-group">
-                        <label class="form-label">Token GitLab</label>
-                        <input type="password" id="cfgToken" placeholder="glpat-xxxx…" autocomplete="off" />
-                    </div>
-                </div>
-                <div class="form-row">
-                    <div class="form-group">
-                        <label class="form-label">URL do GitLab</label>
-                        <input type="text" id="cfgUrl" placeholder="https://gitlab.4mti.com.br" />
-                    </div>
-                </div>
-                <div class="form-row">
-                    <div class="form-group" style="flex:0 0 150px">
-                        <label class="form-label">ID do Grupo</label>
-                        <input type="text" id="cfgGroup" placeholder="94" />
-                    </div>
-                    <div class="form-group">
-                        <label class="form-label">Milestone do GitLab</label>
-                        <input type="text" id="cfgMilestone" placeholder="Cliente) Porto Seguro - EPC" />
-                    </div>
-                </div>
                 <div class="form-actions">
                     <button class="btn" onclick="cancelProjForm()">Cancelar</button>
                     <button class="btn primary" onclick="saveNewProject()">✓ Salvar Projeto</button>
@@ -351,7 +513,10 @@
                 <div class="modal-cfg-separator"></div>
             </div>
 
-            <p class="modal-cfg-hint">As configurações são salvas localmente no navegador.</p>
+            <div id="migrationButtonWrap"></div>
+            <div id="backlogImportButtonWrap"></div>
+
+            <p class="modal-cfg-hint">As configurações são salvas na nuvem (Firestore).</p>
         </div>
     </div>
 
@@ -359,6 +524,8 @@
     <div class="view-fab" id="viewFab">
         <button class="fab-btn active" id="fabMacro" onclick="switchView('macro')" title="Visão macro (milestones)">Macro</button>
         <button class="fab-btn" id="fabIssues" onclick="switchView('issues')" title="Visão de issues">Issues</button>
+        <button class="fab-btn" id="fabKanban" onclick="switchView('kanban')" title="Kanban">Kanban</button>
+        <button class="fab-btn" id="fabBurnup" onclick="switchView('burnup')" title="Burn-up">Burn-up</button>
     </div>
 
     <!-- =============================================
@@ -368,7 +535,7 @@
         <div class="login-bg-blur"></div>
         <div class="login-card">
             <div class="login-logo"></div>
-            <h2 class="login-title">Gantt Chart - GitLab</h2>
+            <h2 class="login-title">Gantt &amp; Kanban</h2>
             <p class="login-subtitle">Acompanhamento de demandas</p>
 
             <!-- Abas -->
@@ -509,11 +676,11 @@
     </div>
 
     <script>
+        /* Config do Firebase client — projetada pra ser pública (não é segredo).
+           Segurança real vem das Firestore Security Rules + Firebase Auth, não
+           de esconder isto. Nenhum token/credencial de serviço externo entra
+           mais aqui desde a remoção da integração com GitLab. */
         window.__API_CONFIG__ = {
-            token: "glpat-JfjiRCcpVzfMx3VSLofR",
-            url: "https://gitlab.4mti.com.br",
-            group: "94",
-            milestone: "Cliente) Porto Seguro - EPC",
             firebaseConfig: {
                 apiKey: "AIzaSyCV_x5ibDv04ta6DRMAtqTZChXhtovFZWo",
                 authDomain: "ganttepc.firebaseapp.com",
@@ -527,7 +694,8 @@
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-auth-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore-compat.js"></script>
-    <script src="script.js?v=20260814-milestones"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+    <script src="script.js?v=20261202-kanban"></script>
 </body>
 
 </html>

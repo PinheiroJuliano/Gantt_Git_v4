@@ -1,0 +1,70 @@
+# Gantt_Git_v4 — Gantt & Kanban
+
+SPA vanilla JS (sem build, sem framework): `index.html` + `script.js` (~2900 linhas) + `style.css`. Hospedado em Vercel (`vercel.json`) e GitHub Pages (`.github/workflows/deploy.yml`). Backend: Firebase (Auth + Firestore), sem servidor próprio.
+
+## Origem
+
+Nasceu como um visualizador de Gantt que puxava Issues do GitLab (grupo/milestone de um cliente específico, "Porto Seguro - EPC") via API v4, com progresso/status sobreposto manualmente num objeto Firestore separado. Em 2026-12-02/03, virou um sistema de gestão de projetos nativo (Kanban + Gantt + burn-up), sem depender de nenhuma API externa — ver "Histórico de decisões" abaixo.
+
+## Stack e persistência
+
+- **Firebase Auth**: login/registro com aprovação por admin (role `pending`→`user`/`admin`), igual ao padrão usado no projeto `thermal-data-analysis`.
+- **Firestore**, coleção `gantt`:
+  - `gantt/projects_registry` → `{ projects: [...], activeProjectId }`. Cada projeto: `{ id, name, kanbanColumns, tags, members, archived, firebaseConfig? }`.
+  - `gantt/users/items/{email}` → perfil do usuário (`role`, `allowedProjects`, `allowedModules`).
+  - `gantt/{projectDocId}` (um por projeto) → `{ milestones (Sprints), phases (Fases), periods (Milestones) }`.
+  - `gantt/{projectDocId}/tasks/{taskId}` (subcoleção) → uma task do Kanban por doc.
+- Sem backend próprio — todo CRUD é client-side, autenticado via Firebase Auth; segurança real depende das Firestore Security Rules (não auditadas nesta sessão).
+
+## Hierarquia de dados
+
+```
+Projeto
+ └─ Fase (phases)                    — recorte grande (ex.: "Fase 1"/"Fase 2")
+     └─ Milestone (periods)          — corte de tempo dentro da Fase (ex.: trimestre/mês)
+         └─ Sprint (internalMilestones, rótulo "Sprint" na UI) — data início/fim, histórico de concluídas
+             └─ Task (tasks/{id})    — Kanban + Gantt
+```
+
+- `Sprint.periodId` → aponta pro Milestone (period).
+- `Milestone (period).phaseId` → aponta pra Fase.
+- `Task.internalMilestoneId` → aponta pro Sprint (não mudou desde a criação do Kanban).
+- **Nota de nomenclatura**: o conceito que o código chama internamente de `internalMilestones`/`ms*` (funções, variáveis) é hoje rotulado como **"Sprint"** na UI — não foi renomeado no código pra evitar um refactor arriscado. Os dois níveis novos usam nomes sem a palavra "milestone" no código (`phases`/`periods`) justamente pra não colidir com esse legado.
+
+### Modelo de uma Task
+```js
+{
+  title, description, columnId, order,
+  start, end,                         // alimentam o Gantt
+  points,                             // peso Fibonacci (1,2,3,5,8,13,21) — alimenta o burn-up
+  status, pct,                        // Andamento/Pausada/Concluída/Aguardando/Não iniciada
+  priority,                           // Baixa/Média/Alta/Urgente
+  impact,                             // Baixo/Médio/Alto
+  assigneeEmail,                      // deve estar em project.members
+  labels,                             // array de IDs de tag (project.tags)
+  internalMilestoneId,                // Sprint
+  createdAt, completedAt, updatedAt,  // Timestamps — createdAt/completedAt alimentam o burn-up
+  iid,                                // numeração cosmética (#12) — id real do Firestore fica em .id
+}
+```
+
+## Views
+
+`macro` (Sprints, com filtro por Fase/Milestone) · `issues` (Gantt flat, com filtros de status/prioridade/"minhas tasks") · `kanban` (board com colunas configuráveis por projeto, drag-and-drop nativo HTML5) · `burnup` (Chart.js, escopo x concluído em pontos) · `drill` (Sprint → suas tasks) · modo externo (`?externo=1`, somente leitura, sem exigir login completo).
+
+## Histórico de decisões
+
+| Data | Decisão |
+|------|---------|
+| 2026-12-02 | **Remoção total do GitLab.** O repositório (`github.com/PinheiroJuliano/Gantt_Git_v4`) é público e tinha um token real do GitLab exposto em 2 lugares (`config.json` e um `<script>` inline no `index.html`) — achado durante o estudo da estrutura, revogação tratada separadamente pelo usuário. Decisão: construir um Kanban nativo (Firestore) em vez de conectar no Microsoft Planner (exigiria OAuth/MSAL que o app nunca teve, e o Planner tem modelo de progresso pobre — só 3 estados, sem campo de pontos). Removida toda a camada de fetch (`fetchAllPages`/`loadFromAPI`/`mapIssue`/`inferStatus`/`inferProgress`) e o layer `progress[iid]` que existia só pra sobrepor dados do GitLab — `pct`/`status` passaram a ser campos diretos na task. Limpeza adicional: uma segunda chave hardcoded (JSONBin, fallback morto) também foi removida, junto com `database.json`/`.gitlab-ci.yml` legados. Migração dos dados antigos (issues/progress salvos no Firestore) pra tasks novas via botão admin "Importar dados do GitLab" (`runMigration`), com correção de `createdAt` usando a melhor data disponível (`issue.start`) pra não distorcer o burn-up histórico. |
+| 2026-12-02 | **Kanban + burn-up nativos.** Colunas configuráveis por projeto (`project.kanbanColumns`, modal "⊟ Colunas"), drag-and-drop via HTML5 Drag and Drop API nativa (primeira vez nesse padrão no projeto — antes só existia arraste manual de mouse/touch pra % de progresso). Burn-up com Chart.js via CDN (primeira dependência externa real do app) — 2 curvas (escopo/concluído em pontos) somadas por `createdAt`/`completedAt` de cada task. |
+| 2026-12-02/03 | **8 melhorias incrementais**: (1) Tags cadastráveis pelo admin por projeto (`project.tags`), chips no Kanban/Gantt reaproveitando `buildIssueLabelsHTML` (função que já existia, criada originalmente pras labels do GitLab, estava sem uso). (2) Atribuição de responsável — `project.members` sincronizado automaticamente quando o admin marca/desmarca um usuário nos projetos dele (não lê a coleção global de usuários, por escopo/segurança). (3) Peso Fibonacci substituindo o campo livre de "Pontos". (4) Prioridade (Baixa/Média/Alta/Urgente), com filtro próprio. (6) 4 botões de intervalo rápido no burn-up (último mês/3 meses/semestre/ano). (7) Navegação por arraste (pan) no gráfico de burn-up, via `mousedown`/`mousemove` direto no canvas — sem plugin novo, pra não precisar de um adapter de escala de tempo. (8) Feedback visual no drag-and-drop (coluna de destino destaca, card fica semitransparente arrastando, pisca ao soltar). (9) Arquivar projetos (`project.archived`) — some da lista principal sem apagar nada, tela "Projetos arquivados" só pro admin. *(Item 5, colunas configuráveis, já tinha saído pronto do passo anterior.)* |
+| 2026-12-03 | **Hierarquia Fase > Milestone > Sprint > Task.** O que já existia como "Milestone" (data início/fim + histórico de sprint) foi re-rotulado como **"Sprint"** na UI (sem renomear função/variável no código) pra abrir espaço pra dois níveis novos acima: **Fase** (recorte grande, ex. "Fase 1"/"Fase 2") e **Milestone** (novo conceito — corte de tempo dentro da Fase, maior que o Sprint). Decisão de custo: em vez de construir telas de drill-down novas (Fases→Milestones→Sprints), a visão Macro existente ganhou só 2 filtros (Fase/Milestone) + badge — reaproveita 100% da tabela/toolbar que já existia. |
+| 2026-12-03 | **Import do backlog da planilha de burn-up do projeto `thermal-data-analysis`** (`docs/burnup_thermal_data_analysis.xlsx`, aba Backlog, 40 itens) pro projeto "TTP - T-DAS". Botão admin-only "Importar backlog TDA" (`runBacklogImport`, mesmo padrão do `runMigration` do GitLab): cria 2 Fases, 1 Milestone + 1 Sprint "importado" por Fase (pra aparecer na visão Macro), 1 tag por categoria da planilha (12 tags), e as 40 tasks na coluna certa por status (Concluído/Em andamento/Pendente → mapeamento direto pras 3 colunas padrão). Datas de `createdAt`/`completedAt` corrigidas pra bater com "Inclusão no escopo"/"Conclusão" da planilha (não a data de hoje), pra não destruir o histórico real no burn-up. Guardado por `project.backlogImportedAt` — não roda duas vezes. |
+
+## Estado atual / pendências
+
+- **Nada commitado ainda** — todo o trabalho acima está só no working tree local (`git status` mostra tudo como `M`/`D`/`??`). Precisa revisão + commit + push antes de ir pra produção (Vercel/GitHub Pages redeployam automaticamente no push).
+- **Não testado num navegador real de ponta a ponta** — só verificado estaticamente (sintaxe JS, toda função/ID referenciada existe). Falta: criar Fase/Milestone/Sprint reais, rodar o import do backlog, testar drag-and-drop, testar o pan do burn-up.
+- **Token do GitLab exposto no histórico do git** — mesmo removido do `HEAD` atual, continua legível nos commits antigos (`29ddeb6` em diante) enquanto o histórico não for reescrito (ação destrutiva, decisão separada do usuário). Revogação do token no GitLab é responsabilidade do usuário, tratada fora do código.
+- **Firestore Security Rules não auditadas** — toda a segurança de leitura/escrita hoje depende de regras que não foram revisadas nesta sessão (só o código client-side).

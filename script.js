@@ -1,8 +1,6 @@
 'use strict';
 
 /* ─── CONSTANTS & STATE ─────────────────────────────────────────────────── */
-const STORE_CFG       = 'gantt_cfg_v2';
-const STORE_PROG      = 'gantt_prog_v2';
 const STORE_PROJECTS  = 'gantt_projects_v1';
 const STORE_ACTIVE    = 'gantt_active_project_v1';
 const STORE_THEME     = 'gantt_theme_v1';
@@ -19,27 +17,33 @@ const STATUS_CLASS = {
   'Andamento':'sb-a','Pausada':'sb-p',
   'Concluída':'sb-c','Aguardando':'sb-w','Não iniciada':'sb-w',
 };
+const FIBONACCI_WEIGHTS = [1,2,3,5,8,13,21];
+const IMPACT_LEVELS   = ['Baixo','Médio','Alto'];
+const IMPACT_COLORS   = { 'Baixo':'var(--gray)', 'Médio':'var(--amber)', 'Alto':'var(--red)' };
+const PRIORITY_LEVELS = ['Baixa','Média','Alta','Urgente'];
+const PRIORITY_COLORS = { 'Baixa':'var(--gray)', 'Média':'var(--amber)', 'Alta':'var(--orange)', 'Urgente':'var(--red)' };
+
 const SUM_CLASS = {
   'Andamento':'s-a','Pausada':'s-p',
   'Concluída':'s-c','Aguardando':'s-w','Não iniciada':'s-w',
 };
 const MS_COLOR_POOL = ['#2e6fcc', '#2f9e44', '#f08c00', '#e03131', '#7048e8', '#0ca678', '#495057', '#d6336c'];
+const DEFAULT_KANBAN_COLUMNS = [
+  { id: 'todo',  name: 'A Fazer',   color: 'var(--gray)', order: 0, isDoneColumn: false },
+  { id: 'doing', name: 'Fazendo',   color: 'var(--blue)', order: 1, isDoneColumn: false },
+  { id: 'done',  name: 'Concluído', color: 'var(--green)',order: 2, isDoneColumn: true  },
+];
 
-const JSONBIN_ID  = "6a17424b21f9ee59d2927ff3";
-const JSONBIN_KEY = "$2a$10$3Gy2uaQPtFI5sYWND4e1nOAhKfNcwnqAt/had4F0jmKdWSSItcaGS";
-const JSONBIN_API = `https://api.jsonbin.io/v3/b/${JSONBIN_ID}`;
-
-let allIssues         = [];
-let progress          = {};
-let internalMilestones= [];
+let allIssues         = [];  // tasks do Kanban (nome mantido pra não quebrar o Gantt/macro/external que já leem allIssues)
+let internalMilestones= [];  // = Sprints (rótulo na UI); campo/estrutura não muda
+let phases  = [];  // Fase (novo, nível acima do Milestone)
+let periods = [];  // Milestone (novo, nível entre Fase e Sprint) — [{id,name,start,end,color,phaseId}]
 let timeline          = null;
 let macroTimeline     = null;
 let db                = null;
 let externalTimeline  = null;
 let externalExpandedMilestones = new Set();
-let issuesSyncedAt    = null;
-let lastIssueLoadPartial = false;
-let msSaveFeedbackTimer = null;
+let taskUnsubscribe   = null;  // unsubscribe() do listener onSnapshot ativo em gantt/{projectDocId}/tasks
 
 const IS_EXTERNAL_MODE = new URLSearchParams(window.location.search).has('externo') ||
                          new URLSearchParams(window.location.search).has('external');
@@ -53,10 +57,7 @@ let userProfile  = null;  // { role, allowedProjects, allowedModules, displayNam
   projects: [{
     id: 'proj_<ts>',
     name: 'EPC',
-    token: '',
-    url: 'https://gitlab...',
-    group: '94',
-    milestone: 'Cliente) Porto Seguro - EPC',
+    kanbanColumns: [{ id, name, color, order, isDoneColumn }],
     firebaseConfig: {...} | null,
   }]
   activeProjectId: string | null
@@ -314,7 +315,7 @@ function updateUserWidget(user, profile) {
     const allowed = canAccessConfig(profile);
     milestonesBtn.style.display = allowed ? '' : 'none';
     milestonesBtn.disabled = !allowed;
-    milestonesBtn.title = allowed ? 'Milestones' : 'Milestones indisponíveis';
+    milestonesBtn.title = allowed ? 'Sprints' : 'Sprints indisponíveis';
   }
   widget.style.display = '';
 }
@@ -457,8 +458,9 @@ window.doLogout = async function() {
   if (dd) dd.classList.remove('open');
   await firebase.auth().signOut();
   // Limpa estado local
-  projects = []; activeProjectId = null; progress = {};
-  internalMilestones = []; allIssues = []; currentUser = null; userProfile = null;
+  if (taskUnsubscribe) { taskUnsubscribe(); taskUnsubscribe = null; }
+  projects = []; activeProjectId = null;
+  internalMilestones = []; phases = []; periods = []; allIssues = []; currentUser = null; userProfile = null;
   document.getElementById('userWidget').style.display = 'none';
   showLoginUI();
 };
@@ -624,7 +626,8 @@ window.openUserProjectsPanel = function(email) {
       <span class="admin-proj-row-name">Visão externa</span>
     </label>`;
 
-  const projectsHTML = projects.length ? projects.map(p => {
+  const assignableProjects = projects.filter(p => !p.archived);
+  const projectsHTML = assignableProjects.length ? assignableProjects.map(p => {
     const checked  = currentProjects.includes(p.id);
     return `
       <label class="admin-proj-row${checked ? ' selected' : ''}" id="projrow-${p.id}">
@@ -672,6 +675,20 @@ window.saveUserProjects = async function() {
     await db.collection('gantt').doc('users').collection('items')
       .doc(_adminProjectsTargetEmail)
       .update({ allowedProjects: selectedIds, allowedModules: selectedModules });
+
+    // Espelha em project.members (lista de responsáveis disponíveis pra
+    // atribuir tasks) — adiciona nos projetos selecionados, remove dos que
+    // não estão mais selecionados.
+    const email = _adminProjectsTargetEmail;
+    const displayName = _adminUsersCache[email]?.displayName || email;
+    const selectedSet = new Set(selectedIds);
+    projects = projects.map(p => {
+      const members = (p.members || []).filter(m => m.email !== email);
+      if (selectedSet.has(p.id)) members.push({ email, displayName });
+      return { ...p, members };
+    });
+    saveProjectsLocal();
+
     closeProjectsPanel();
     window.openAdminUsersModal(); // atualiza contador e módulos
   } catch(e) {
@@ -681,39 +698,6 @@ window.saveUserProjects = async function() {
     if (btn) { btn.disabled = false; btn.textContent = '✓ Salvar permissões'; }
   }
 };
-
-/* ─── CONFIG (compatibilidade) ───────────────────────────────────────────── */
-const DEFAULT_CFG = {
-  token:'', url:'https://gitlab.4mti.com.br', group:'94',
-  milestone:'Cliente) Porto Seguro - EPC',
-};
-function loadCfg() {
-  const proj = getActiveProject();
-  if (proj) return { ...DEFAULT_CFG, ...proj };
-  if (window.__API_CONFIG__?.token) return { ...DEFAULT_CFG, ...window.__API_CONFIG__ };
-  try {
-    const local = JSON.parse(localStorage.getItem(STORE_CFG) || '{}');
-    if (local.token) return { ...DEFAULT_CFG, ...local };
-  } catch(e) {}
-  return { ...DEFAULT_CFG };
-}
-
-/* ─── PROGRESS STORE ─────────────────────────────────────────────────────── */
-function progressKey() {
-  return activeProjectId ? `${STORE_PROG}_${activeProjectId}` : STORE_PROG;
-}
-function loadProgress() {
-  try { progress = JSON.parse(localStorage.getItem(progressKey()) || '{}'); } catch { progress = {}; }
-}
-function saveProgress() {
-  localStorage.setItem(progressKey(), JSON.stringify(progress));
-  updateSaveIndicator();
-}
-function updateSaveIndicator() {
-  const n = Object.keys(progress).length;
-  const el = document.getElementById('saveIndicator');
-  if (el) el.innerHTML = n ? `<span class="save-dot"></span>${n} issue(s) com progresso salvo` : '';
-}
 
 /* ─── MILESTONES STORE ───────────────────────────────────────────────────── */
 function milestonesKey() {
@@ -736,8 +720,8 @@ function buildIssueSnapshot(issue) {
     labels: Array.isArray(issue.labels) ? issue.labels : [],
     start: issue.start || null,
     end: issue.end || null,
-    apiProgress: issue.apiProgress ?? 0,
-    apiStatus: issue.apiStatus || 'Não iniciada',
+    pct: issue.pct ?? 0,
+    status: issue.status || 'Não iniciada',
   };
 }
 
@@ -766,158 +750,128 @@ function syncMilestoneIssueSnapshots() {
   return changed;
 }
 
-function applyLoadedIssues(raw, ignoredLabels = ['Ready', 'Specification']) {
-  allIssues = raw.map(mapIssue).filter(i => !i.labels.some(l => ignoredLabels.includes(l)));
-  allIssues.sort((a,b) =>
-    (a.end || '9999-12-31').localeCompare(b.end || '9999-12-31') ||
-    (a.start || '9999-12-31').localeCompare(b.start || '9999-12-31')
-  );
+/* ─── TASKS (Kanban, Firestore) ──────────────────────────────────────────── */
+function tasksCollection() {
+  return db.collection('gantt').doc(projectDocId()).collection('tasks');
 }
 
-function applyIssueDefaultsFromApi() {
-  let needsSync = false;
-  allIssues.forEach(issue => {
-    if (issue.apiStatus === 'Concluída') {
-      if (!progress[issue.iid] ||
-          progress[issue.iid].status !== 'Concluída' ||
-          progress[issue.iid].pct    !== 100) {
-        progress[issue.iid] = {
-          ...progress[issue.iid],
-          pct: 100, status: 'Concluída',
-          projectId: activeProjectId,
-          updatedAt: new Date().toISOString(),
-        };
-        needsSync = true;
-      }
-    } else if (hasIssueLabel(issue, 'Validation') && (!progress[issue.iid] || (progress[issue.iid].pct ?? 0) < 80)) {
-      progress[issue.iid] = {
-        ...progress[issue.iid],
-        pct: 80,
-        status: progress[issue.iid]?.status || issue.apiStatus,
-        projectId: activeProjectId,
-        updatedAt: new Date().toISOString(),
-      };
-      needsSync = true;
-    } else if (!progress[issue.iid]) {
-      progress[issue.iid] = {
-        pct: issue.apiProgress, status: issue.apiStatus,
-        projectId: activeProjectId,
-        updatedAt: new Date().toISOString(),
-      };
-      needsSync = true;
-    } else if (!progress[issue.iid].status) {
-      progress[issue.iid].status    = issue.apiStatus;
-      progress[issue.iid].projectId = activeProjectId;
-      needsSync = true;
-    }
-  });
-  if (needsSync) saveProgress();
-  return needsSync;
+/* Assina (onSnapshot) as tasks do projeto ativo — substitui o antigo
+   "Carregar do GitLab": não existe mais sincronizar, o Firestore já é a
+   fonte. Cancela qualquer listener anterior antes de assinar o novo
+   projeto. */
+function subscribeTasks() {
+  if (taskUnsubscribe) { taskUnsubscribe(); taskUnsubscribe = null; }
+  if (!db) { allIssues = []; render(); if (currentView==='macro') renderMacro(); return; }
+  taskUnsubscribe = tasksCollection().onSnapshot(snap => {
+    allIssues = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    allIssues.sort((a,b) =>
+      (a.end || '9999-12-31').localeCompare(b.end || '9999-12-31') ||
+      (a.start || '9999-12-31').localeCompare(b.start || '9999-12-31')
+    );
+    if (IS_EXTERNAL_MODE) { renderExternalView(); return; }
+    render();
+    if (currentView === 'macro')  renderMacro();
+    if (currentView === 'kanban') renderKanban();
+    if (currentView === 'burnup') renderBurnup();
+  }, err => console.error('Erro ao observar tasks:', err));
 }
 
-/* ─── CLOUD STORE ─────────────────────────────────────────────────────────── */
-async function loadIssuesFromCentralCache() {
-  if (!db) return false;
+function nextTaskSeq() {
+  return (allIssues.reduce((max, t) => Math.max(max, Number(t.iid) || 0), 0)) + 1;
+}
+
+async function createTask(data) {
+  if (!db) return null;
+  const col = getActiveProject()?.kanbanColumns?.find(c => c.id === data.columnId);
+  const doc = {
+    title: data.title || '', description: data.description || '',
+    columnId: data.columnId, order: data.order ?? Date.now(),
+    start: data.start || null, end: data.end || null,
+    points: FIBONACCI_WEIGHTS.includes(Number(data.points)) ? Number(data.points) : FIBONACCI_WEIGHTS[0],
+    status: data.status || 'Andamento', pct: Number(data.pct) || 0,
+    internalMilestoneId: data.internalMilestoneId || null,
+    impact: IMPACT_LEVELS.includes(data.impact) ? data.impact : 'Médio',
+    priority: PRIORITY_LEVELS.includes(data.priority) ? data.priority : 'Média',
+    assigneeEmail: data.assigneeEmail || null,
+    iid: nextTaskSeq(), url: '', labels: Array.isArray(data.labels) ? data.labels : [],
+    state: col?.isDoneColumn ? 'closed' : 'opened',
+    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+    completedAt: col?.isDoneColumn ? firebase.firestore.FieldValue.serverTimestamp() : null,
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  };
+  const ref = await tasksCollection().add(doc);
+  return ref.id;
+}
+
+async function updateTask(taskId, patch) {
+  if (!db || !taskId) return;
+  try {
+    await tasksCollection().doc(taskId).update({ ...patch, updatedAt: firebase.firestore.FieldValue.serverTimestamp() });
+  } catch(e) { console.error('Erro ao atualizar task:', e); }
+}
+
+async function deleteTask(taskId) {
+  if (!db || !taskId) return;
+  try { await tasksCollection().doc(taskId).delete(); }
+  catch(e) { console.error('Erro ao remover task:', e); }
+}
+
+/* Move uma task pra outra coluna (drag-and-drop) — grava completedAt quando
+   a coluna de destino é a marcada como "coluna de concluído" (isDoneColumn),
+   e limpa quando sai dela. */
+async function moveTask(taskId, columnId, order) {
+  const col = getActiveProject()?.kanbanColumns?.find(c => c.id === columnId);
+  const patch = { columnId, order };
+  if (col?.isDoneColumn) {
+    patch.completedAt = firebase.firestore.FieldValue.serverTimestamp();
+    patch.state = 'closed'; patch.status = 'Concluída'; patch.pct = 100;
+  } else {
+    patch.completedAt = null; patch.state = 'opened';
+    const task = allIssues.find(t => t.id === taskId);
+    if (task?.status === 'Concluída') { patch.status = 'Andamento'; patch.pct = 90; }
+  }
+  return updateTask(taskId, patch);
+}
+
+/* ─── CLOUD STORE (milestones do projeto) ────────────────────────────────── */
+async function loadCentralData() {
+  if (!db) { render(); return; }
   try {
     const doc = await db.collection('gantt').doc(projectDocId()).get();
-    if (!doc.exists) return false;
-    const data = doc.data() || {};
-    if (!Array.isArray(data.issues) || !data.issues.length) return false;
-
-    allIssues = data.issues;
-    issuesSyncedAt = data.issuesSyncedAt || null;
-    return issuesSyncedAt || true;
-  } catch(e) {
-    console.error('Falha ao recuperar cache de issues:', e);
-    return false;
-  }
-}
-
-function findProjectByConfig(cfg = {}) {
-  return projects.find(p =>
-    (!cfg.group || String(p.group || '') === String(cfg.group || '')) &&
-    (!cfg.milestone || String(p.milestone || '') === String(cfg.milestone || '')) &&
-    (!cfg.url || String(p.url || '').replace(/\/$/, '') === String(cfg.url || '').replace(/\/$/, ''))
-  ) || null;
-}
-
-async function loadCentralData() {
-  if (db) {
-    try {
-      const doc = await db.collection('gantt').doc(projectDocId()).get();
-      if (doc.exists) {
-        const data = doc.data() || {};
-        progress            = data.progress   || {};
-        internalMilestones  = data.milestones || internalMilestones;
-        if (data.issues) {
-          allIssues = data.issues;
-          issuesSyncedAt = data.issuesSyncedAt || null;
-        }
-        saveMilestonesLocal();
-        saveProgress();
-      }
-      render();
-    } catch(e) { console.error('Erro ao carregar do Firestore:', e); }
-    return;
-  }
-  // Fallback JSONBin (sem isolamento por projeto — legado)
-  try {
-    const resp = await fetch(JSONBIN_API + '/latest', { headers:{ 'X-Master-Key': JSONBIN_KEY } });
-    if (resp.ok) {
-      const data  = await resp.json();
-      const rec   = data.record || {};
-      if (rec.progress !== undefined) {
-        progress           = rec.progress   || {};
-        internalMilestones = rec.milestones || internalMilestones;
-        saveMilestonesLocal();
-        saveProgress();
-      } else { progress = rec; }
-      render();
+    if (doc.exists) {
+      const data = doc.data() || {};
+      internalMilestones = data.milestones || internalMilestones;
+      phases  = data.phases  || [];
+      periods = data.periods || [];
+      saveMilestonesLocal();
     }
-  } catch(e) { console.error('Erro ao carregar JSONBin:', e); }
+    render();
+  } catch(e) { console.error('Erro ao carregar do Firestore:', e); }
 }
 
-async function saveToCentralData(options = {}) {
-  const { includeIssues = false } = options;
-  if (db) {
-    try {
-      const payload = {
-        progress,
-        milestones: internalMilestones,
-        projectId: activeProjectId,
-        updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
-      };
-      if (includeIssues && allIssues.length > 0) {
-        syncMilestoneIssueSnapshots();
-        payload.issues         = allIssues;
-        issuesSyncedAt         = new Date().toISOString();
-        payload.issuesSyncedAt = issuesSyncedAt;
-      }
-      await db.collection('gantt').doc(projectDocId()).set(payload, { merge: true });
-    } catch(e) { console.error('Erro ao salvar no Firestore:', e); }
-    return;
-  }
+async function saveToCentralData() {
+  if (!db) return;
   try {
-    await fetch(JSONBIN_API, {
-      method:'PUT',
-      headers:{ 'Content-Type':'application/json', 'X-Master-Key': JSONBIN_KEY },
-      body: JSON.stringify({ progress, milestones: internalMilestones }),
-    });
-  } catch(e) { console.error('Erro ao salvar JSONBin:', e); }
+    syncMilestoneIssueSnapshots();
+    await db.collection('gantt').doc(projectDocId()).set({
+      milestones: internalMilestones,
+      phases, periods,
+      projectId: activeProjectId,
+      updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+    }, { merge: true });
+  } catch(e) { console.error('Erro ao salvar no Firestore:', e); }
 }
 
 /* ─── PROJECT SWITCHING ──────────────────────────────────────────────────── */
 async function switchProject(projectId) {
   if (projectId === activeProjectId) return;
   // Persiste estado atual antes de trocar
-  saveProgress();
   saveMilestonesLocal();
 
   activeProjectId = projectId;
   saveProjectsLocal();
 
   // Carrega estado do novo projeto
-  loadProgress();
   loadMilestonesLocal();
   allIssues = [];
 
@@ -925,6 +879,7 @@ async function switchProject(projectId) {
   if (proj) {
     initFirebase(proj.firebaseConfig || null);
     await loadCentralData();
+    subscribeTasks();
   }
 
   updateProjectBadge();
@@ -949,30 +904,48 @@ window.switchView = function(view) {
   drillMsId   = null;
   const macroWrap  = document.getElementById('macroWrap');
   const issuesWrap = document.getElementById('issuesWrap');
+  const kanbanWrap = document.getElementById('kanbanWrap');
+  const burnupWrap = document.getElementById('burnupWrap');
   const macroTb    = document.getElementById('macroToolbar');
   const issueTb    = document.getElementById('issueToolbar');
+  const burnupTb   = document.getElementById('burnupToolbar');
   const breadcrumb = document.getElementById('breadcrumb');
   const btnMs      = document.getElementById('btnMilestones');
   const drillEditBtn = document.getElementById('btnEditDrillMilestone');
   const fabMacro   = document.getElementById('fabMacro');
   const fabIssues  = document.getElementById('fabIssues');
+  const fabKanban  = document.getElementById('fabKanban');
+  const fabBurnup  = document.getElementById('fabBurnup');
   const history    = document.getElementById('sprintHistory');
+  const allWraps   = [macroWrap, issuesWrap, kanbanWrap, burnupWrap];
+  const allFabs    = [fabMacro, fabIssues, fabKanban, fabBurnup];
+  allWraps.forEach(w => { if (w) w.style.display = 'none'; });
+  allFabs.forEach(f => { if (f) f.classList.remove('active'); });
+  if (macroTb) macroTb.style.display = 'none';
+  if (issueTb) issueTb.style.display = 'none';
+  if (burnupTb) burnupTb.style.display = 'none';
+  breadcrumb.style.display='none'; btnMs.style.display='none';
+  if (drillEditBtn) drillEditBtn.style.display='none';
+  if (history) history.style.display='none';
+
   if (view === 'macro') {
-    macroWrap.style.display=''; issuesWrap.style.display='none';
-    macroTb.style.display='';  issueTb.style.display='none';
-    breadcrumb.style.display='none'; btnMs.style.display=canAccessConfig(userProfile) ? '' : 'none';
-    if (drillEditBtn) drillEditBtn.style.display='none';
-    if (history) history.style.display='none';
-    fabMacro.classList.add('active'); fabIssues.classList.remove('active');
+    macroWrap.style.display=''; macroTb.style.display='';
+    btnMs.style.display = canAccessConfig(userProfile) ? '' : 'none';
+    fabMacro.classList.add('active');
     renderMacro();
   } else if (view === 'issues') {
-    macroWrap.style.display='none'; issuesWrap.style.display='';
-    macroTb.style.display='none';  issueTb.style.display='';
-    breadcrumb.style.display='none'; btnMs.style.display=canAccessConfig(userProfile) ? '' : 'none';
-    if (drillEditBtn) drillEditBtn.style.display='none';
-    if (history) history.style.display='none';
-    fabMacro.classList.remove('active'); fabIssues.classList.add('active');
+    issuesWrap.style.display=''; issueTb.style.display='';
+    btnMs.style.display = canAccessConfig(userProfile) ? '' : 'none';
+    fabIssues.classList.add('active');
     render();
+  } else if (view === 'kanban') {
+    kanbanWrap.style.display='';
+    fabKanban.classList.add('active');
+    renderKanban();
+  } else if (view === 'burnup') {
+    burnupWrap.style.display=''; if (burnupTb) burnupTb.style.display='';
+    fabBurnup.classList.add('active');
+    renderBurnup();
   }
 };
 
@@ -1023,134 +996,6 @@ window.changeDrillMilestone = function(msId) {
   enterDrill(msId);
 };
 
-/* ─── API ─────────────────────────────────────────────────────────────────── */
-function setApiStatus(msg, cls) {
-  const el = document.getElementById('api-status');
-  if (el) { el.textContent = msg; el.className = cls; }
-}
-
-async function fetchAllPages(url, token) {
-  const headers = { 'Private-Token': token };
-  const retryDelay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
-  lastIssueLoadPartial = false;
-  let page = 1, results = [];
-  while (true) {
-    const sep = url.includes('?') ? '&' : '?';
-    let r;
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      try {
-        r = await fetch(`${url}${sep}per_page=100&page=${page}`, { headers, cache: 'no-store' });
-        break;
-      } catch (e) {
-        if (attempt < 3) {
-          await retryDelay(350 * attempt);
-          continue;
-        }
-        if (results.length) {
-          lastIssueLoadPartial = true;
-          console.warn(`Falha ao carregar a página ${page}; renderizando ${results.length} issue(s) já recebidas.`, e);
-          return results;
-        }
-        throw e;
-      }
-    }
-    if (!r.ok) {
-      if (results.length) {
-        lastIssueLoadPartial = true;
-        console.warn(`GitLab retornou HTTP ${r.status} na página ${page}; renderizando ${results.length} issue(s) já recebidas.`);
-        return results;
-      }
-      throw new Error(`HTTP ${r.status}`);
-    }
-    const data = await r.json();
-    results = results.concat(data);
-    if (data.length < 100) break;
-    page++;
-  }
-  return results;
-}
-
-function inferStatus(issue) {
-  if (issue.state === 'closed') return 'Concluída';
-  const labels = (issue.labels || []).map(l => l.toLowerCase());
-  if (labels.includes('done')) return 'Concluída';
-  if (labels.some(l => ['pausada','paused','bloqueada','blocked'].includes(l))) return 'Pausada';
-  if (labels.some(l => ['aguardando','waiting','pendente'].includes(l))) return 'Aguardando';
-  return 'Andamento';
-}
-function hasIssueLabel(issue, labelName) {
-  const expected = String(labelName || '').toLowerCase();
-  return (issue.labels || []).some(label => String(label).toLowerCase() === expected);
-}
-function inferProgress(issue) {
-  const desc   = issue.description || '';
-  const labels = (issue.labels || []).map(l => l.toLowerCase());
-  if (labels.includes('done')) return 100;
-  if (labels.includes('validation')) return 80;
-  const done  = (desc.match(/-\s*\[x\]/gi) || []).length;
-  const total = (desc.match(/-\s*\[[ x]\]/gi) || []).length;
-  if (total > 0) return Math.round(done / total * 100);
-  const m = desc.match(/(?:progress|progresso)\s*:\s*(\d{1,3})/i);
-  if (m) return Math.min(100, parseInt(m[1]));
-  return issue.state === 'closed' ? 100 : 0;
-}
-function mapIssue(raw) {
-  const ms    = raw.milestone || {};
-  const start = ms.start_date || raw.created_at?.slice(0, 10);
-  const end   = raw.due_date  || ms.due_date || null;
-  return {
-    iid: raw.iid, id: raw.id, title: raw.title || '', url: raw.web_url || '',
-    state: raw.state || '', labels: raw.labels || [], start, end,
-    apiProgress: inferProgress(raw), apiStatus: inferStatus(raw),
-  };
-}
-
-async function loadFromAPI() {
-  const cfg = loadCfg();
-  if (!cfg.token || !cfg.url || !cfg.group) {
-    setApiStatus('⚠ Token ou IDs ausentes', 'warn'); return;
-  }
-  setApiStatus('⏳ Carregando...', 'loading');
-  try {
-    const params        = new URLSearchParams({ state: 'all', per_page: '100' });
-    if (cfg.milestone)  params.append('milestone', cfg.milestone);
-    const ignoredLabels = ['Ready', 'Specification'];
-    if (ignoredLabels.length) params.append('not[labels]', ignoredLabels.join(','));
-
-    const raw = await fetchAllPages(
-      `${cfg.url}/api/v4/groups/${cfg.group}/issues?${params.toString()}`, cfg.token
-    );
-    applyLoadedIssues(raw, ignoredLabels);
-
-    document.getElementById('msBadge').textContent =
-      (getActiveProject()?.name || cfg.milestone || 'Todas');
-    document.getElementById('btnReload').style.display = 'inline-block';
-    setApiStatus(`${lastIssueLoadPartial ? '⚠ Parcial:' : '✅'} ${allIssues.length} issues`, lastIssueLoadPartial ? 'warn' : 'ok');
-    resetIssueFilters();
-
-    applyIssueDefaultsFromApi();
-    await saveToCentralData({ includeIssues: true });
-
-    if (document.getElementById('msFormModal').style.display !== 'none') populateIssuePicker();
-    render();
-    if (currentView === 'macro') renderMacro();
-  } catch(e) {
-    console.error('Erro ao carregar do GitLab, tentando cache...', e);
-    const cachedAt = await loadIssuesFromCentralCache();
-    if (cachedAt) {
-      const syncDate = cachedAt === true ? 'desconhecida' : fmtBR(String(cachedAt).slice(0,10));
-      setApiStatus(`☁ Cache: ${allIssues.length} issues (Sinc: ${syncDate})`, 'ok');
-      document.getElementById('btnReload').style.display = 'inline-block';
-      resetIssueFilters();
-      if (document.getElementById('msFormModal').style.display !== 'none') populateIssuePicker();
-      render();
-      if (currentView === 'macro') renderMacro();
-      return;
-    }
-    setApiStatus(`❌ Erro: ${e.message}`, 'err');
-  }
-}
-
 /* ─── FILTERS ─────────────────────────────────────────────────────────────── */
 function getCurrentWeekRange() {
   const now = new Date(TODAY), day = now.getDay();
@@ -1169,6 +1014,8 @@ function resetIssueFilters() {
   document.getElementById('filterSearch').value = '';
   document.getElementById('filterStatus').value = '';
   document.getElementById('filterState').value = '';
+  const fp = document.getElementById('filterPriority'); if (fp) fp.value = '';
+  const fm = document.getElementById('filterMine'); if (fm) fm.checked = false;
   setDefaultFilters();
 }
 
@@ -1183,14 +1030,18 @@ function applyFilters() {
     const iids = new Set((ms?.issueIids || []).map(Number));
     issues = issues.filter(i => iids.has(Number(i.iid)));
   }
-  const from   = document.getElementById('filterFrom').value;
-  const to     = document.getElementById('filterTo').value;
-  const status = document.getElementById('filterStatus').value;
-  const state  = document.getElementById('filterState').value;
-  const search = document.getElementById('filterSearch').value.toLowerCase();
+  const from     = document.getElementById('filterFrom').value;
+  const to       = document.getElementById('filterTo').value;
+  const status   = document.getElementById('filterStatus').value;
+  const state    = document.getElementById('filterState').value;
+  const priority = document.getElementById('filterPriority')?.value || '';
+  const mineOnly = document.getElementById('filterMine')?.checked || false;
+  const search   = document.getElementById('filterSearch').value.toLowerCase();
   return issues.filter(i => {
     if (state && i.state !== state) return false;
-    if (status && effectiveStatus(i) !== status) return false;
+    if (status && i.status !== status) return false;
+    if (priority && i.priority !== priority) return false;
+    if (mineOnly && i.assigneeEmail !== currentUser?.email) return false;
     if (search && !String(i.iid).includes(search) && !i.title.toLowerCase().includes(search)) return false;
     if (from && i.end   && i.end   < from) return false;
     if (to   && i.start && i.start > to)   return false;
@@ -1211,6 +1062,8 @@ function setDefaultMacroFilters() {
 }
 window.resetMacroFilters = function() {
   document.getElementById('macroSearch').value = '';
+  const pf = document.getElementById('macroPhaseFilter'); if (pf) pf.value = '';
+  const pdf = document.getElementById('macroPeriodFilter'); if (pdf) pdf.innerHTML = '<option value="">Todo milestone</option>';
   setDefaultMacroFilters(); renderMacro();
 };
 window.changeMacroWeek = function(days) {
@@ -1220,10 +1073,28 @@ window.changeMacroWeek = function(days) {
   d0.setDate(d0.getDate()+days); d1.setDate(d1.getDate()+days);
   f.value = fmt(d0); t.value = fmt(d1); renderMacro();
 };
+function periodsForPhase(phaseId) {
+  return phaseId ? periods.filter(p => p.phaseId === phaseId) : periods;
+}
+window.onMacroPhaseChange = function() {
+  const phaseId = document.getElementById('macroPhaseFilter').value;
+  const periodSel = document.getElementById('macroPeriodFilter');
+  periodSel.innerHTML = '<option value="">Todo milestone</option>' +
+    periodsForPhase(phaseId).map(p => `<option value="${escAttr(p.id)}">${esc(p.name)}</option>`).join('');
+  renderMacro();
+};
 function applyMacroFilters() {
   const search = document.getElementById('macroSearch').value.toLowerCase();
+  const phaseId  = document.getElementById('macroPhaseFilter')?.value || '';
+  const periodId = document.getElementById('macroPeriodFilter')?.value || '';
   return [...internalMilestones]
     .filter(m => !search || m.name.toLowerCase().includes(search))
+    .filter(m => {
+      if (!phaseId && !periodId) return true;
+      const period = periods.find(p => p.id === m.periodId);
+      if (periodId) return m.periodId === periodId;
+      return period?.phaseId === phaseId;
+    })
     .sort((a,b) =>
       (b.start||'').localeCompare(a.start||'') ||
       (b.end||'').localeCompare(a.end||'') ||
@@ -1258,20 +1129,7 @@ function fmtBR(s) {
 function esc(s) {
   return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
-function effectivePct(issue) {
-  const pct    = progress[issue.iid]?.pct    ?? issue.apiProgress;
-  const status = progress[issue.iid]?.status ?? issue.apiStatus;
-  if (status === 'Concluída') return 100;
-  return pct;
-}
-function effectiveStatus(issue) {
-  const pct = effectivePct(issue);
-  if (pct === 100) return 'Concluída';
-  const status = progress[issue.iid]?.status ?? issue.apiStatus;
-  if (status === 'Concluída' && pct < 100) return 'Andamento';
-  return status;
-}
-function rowOf(iid) { return document.querySelector(`tr[data-iid="${iid}"]`); }
+function rowOf(taskId) { return document.querySelector(`tr[data-task-id="${taskId}"]`); }
 function updateProgUI_Minimal(row, pct, status) {
   if (!row) return;
   const fill  = row.querySelector('.prog-fill');
@@ -1297,7 +1155,7 @@ function render() {
     msBadge.textContent = ms ? ms.name : '—';
   } else {
     const proj = getActiveProject();
-    msBadge.textContent = proj ? proj.name : `${loadCfg().milestone||'Geral'} | Semana ${getWeekNumber(TODAY)}`;
+    msBadge.textContent = proj ? proj.name : `Geral | Semana ${getWeekNumber(TODAY)}`;
   }
   renderSummary(issues);
   buildTimeline('filterFrom','filterTo','tlHeader');
@@ -1311,8 +1169,8 @@ function render() {
 function renderSummary(issues) {
   const counts = {}; let totalPct = 0;
   issues.forEach(i => {
-    const s = effectiveStatus(i);
-    counts[s] = (counts[s]||0)+1; totalPct += effectivePct(i);
+    const s = i.status;
+    counts[s] = (counts[s]||0)+1; totalPct += (i.pct||0);
   });
   const avg = issues.length ? Math.round(totalPct/issues.length) : 0;
   const order = ['Andamento','Concluída','Pausada','Aguardando'];
@@ -1414,9 +1272,15 @@ function buildBarHTML(start, end, status, pct, tl, isOverdue) {
 }
 
 function buildIssueLabelsHTML(issue) {
-  const labels = Array.isArray(issue.labels) ? issue.labels.filter(Boolean) : [];
-  if (!labels.length) return '';
-  return labels.map(label => `<span class="label-chip">${esc(label)}</span>`).join('');
+  const tagIds = Array.isArray(issue.labels) ? issue.labels.filter(Boolean) : [];
+  if (!tagIds.length) return '';
+  const tags = getActiveProject()?.tags || [];
+  return tagIds.map(id => {
+    const tag = tags.find(t => t.id === id);
+    const name = tag?.name || id;
+    const color = tag?.color || 'var(--gray)';
+    return `<span class="label-chip" style="background:${color}20;color:${color};border-color:${color}">${esc(name)}</span>`;
+  }).join('');
 }
 
 function renderRows(issues) {
@@ -1426,8 +1290,8 @@ function renderRows(issues) {
   }
   const todayStr = fmt(TODAY);
   body.innerHTML = issues.map(issue => {
-    const status    = effectiveStatus(issue);
-    const pct       = effectivePct(issue);
+    const status    = issue.status;
+    const pct       = issue.pct||0;
     const color     = STATUS_COLORS[status]||'var(--gray)';
     const sClass    = STATUS_CLASS[status]||'sb-w';
     const isOverdue = issue.end && issue.end < todayStr && status !== 'Concluída';
@@ -1438,24 +1302,27 @@ function renderRows(issues) {
       ? `<span class="issue-ms-tag" style="background:${linkedMs.color||'var(--blue)'}20;color:${linkedMs.color||'var(--blue)'};">${esc(linkedMs.name)}</span>`
       : '';
     const issueLabelsHtml = buildIssueLabelsHTML(issue);
-    return `<tr data-iid="${issue.iid}">
+    const priorityHtml = `<span class="kanban-badge" style="background:${PRIORITY_COLORS[issue.priority]||'var(--gray)'}20;color:${PRIORITY_COLORS[issue.priority]||'var(--gray)'}">${esc(issue.priority||'Média')}</span>`;
+    const assigneeHtml = issue.assigneeEmail
+      ? `<span class="kanban-card-avatar" title="${escAttr(issue.assigneeEmail)}">${memberInitials(issue.assigneeEmail)}</span>` : '';
+    return `<tr data-iid="${issue.iid}" data-task-id="${escAttr(issue.id)}">
       <td><span class="iid">#${issue.iid}</span></td>
       <td>
         ${issue.url
           ? `<a class="issue-link" href="${esc(issue.url)}" target="_blank">${esc(issue.title)}</a>`
-          : `<span>${esc(issue.title)}</span>`}
-        ${(msBadgeHtml || issueLabelsHtml) ? `<div class="issue-meta-tags">${msBadgeHtml}${issueLabelsHtml}</div>` : ''}
+          : `<span onclick="openTaskFormModal('${escAttr(issue.id)}')" style="cursor:pointer">${esc(issue.title)}</span>`}
+        <div class="issue-meta-tags">${assigneeHtml}${priorityHtml}${msBadgeHtml}${issueLabelsHtml}</div>
       </td>
       <td class="date-cell">${fmtBR(issue.start)}</td>
       <td class="date-cell ${isOverdue?'overdue':''}">${fmtBR(issue.end)}</td>
       <td>
-        <select class="sbadge ${sClass}" onchange="changeStatus(${issue.iid},this.value,this)">
+        <select class="sbadge ${sClass}" onchange="changeStatus('${escAttr(issue.id)}',this.value,this)">
           ${['Andamento','Pausada','Concluída','Aguardando'].map(s =>
             `<option value="${s}" ${s===status?'selected':''}>${s}</option>`).join('')}
         </select>
       </td>
       <td class="progress-col">
-        <div class="prog-track" onmousedown="startDrag(event,${issue.iid})" ontouchstart="startDragTouch(event,${issue.iid})">
+        <div class="prog-track" onmousedown="startDrag(event,'${escAttr(issue.id)}')" ontouchstart="startDragTouch(event,'${escAttr(issue.id)}')">
           <div class="prog-fill" style="width:${pct}%;background:${color}"></div>
           <div class="prog-label">${pct}%</div>
         </div>
@@ -1502,7 +1369,7 @@ function getExternalIssues(ms) {
 
   return issues
     .filter(issue => issue.state !== 'closed')
-    .filter(issue => activeStatuses.has(effectiveStatus(issue)))
+    .filter(issue => activeStatuses.has(issue.status))
     .sort((a,b) =>
       (a.end || '9999-12-31').localeCompare(b.end || '9999-12-31') ||
       (a.start || '9999-12-31').localeCompare(b.start || '9999-12-31')
@@ -1605,16 +1472,16 @@ function renderExternalView() {
   const activeMs = getCurrentSprintMilestone();
   const linkedIssues = milestones.flatMap(ms => getExternalMilestoneIssues(ms));
   const range = getExternalRange(milestones, linkedIssues);
-  const title = getActiveProject()?.name || loadCfg().milestone || 'Demandas em andamento';
+  const title = getActiveProject()?.name || 'Demandas em andamento';
   const avg = linkedIssues.length
-    ? Math.round(linkedIssues.reduce((sum, issue) => sum + effectivePct(issue), 0) / linkedIssues.length)
+    ? Math.round(linkedIssues.reduce((sum, issue) => sum + (issue.pct||0), 0) / linkedIssues.length)
     : 0;
   const overdue = milestones.filter(ms => ms.end && ms.end < fmt(TODAY) && getMsProgress(ms).status !== 'Concluída').length;
 
   document.getElementById('externalTitle').textContent = title;
   document.getElementById('externalSubtitle').textContent = activeMs
     ? `Sprint atual | ${activeMs.name} | ${fmtBR(activeMs.start)} a ${fmtBR(activeMs.end)}`
-    : 'Milestones e demandas vinculadas';
+    : 'Sprints e demandas vinculadas';
   document.getElementById('externalRange').textContent = `${fmtBR(range.from)} a ${fmtBR(range.to)}`;
   document.getElementById('msBadge').textContent = 'Externo';
   document.getElementById('externalStats').innerHTML = `
@@ -1648,8 +1515,8 @@ function renderExternalView() {
     const isExpanded = externalExpandedMilestones.has(ms.id);
     const barHTML = buildBarHTML(ms.start, ms.end, status, displayPct, externalTimeline, isOverdue);
     const issueRows = issues.length ? issues.map(issue => {
-      const issueStatus = effectiveStatus(issue);
-      const issuePct = effectivePct(issue);
+      const issueStatus = issue.status;
+      const issuePct = issue.pct||0;
       const issueColor = STATUS_COLORS[issueStatus] || 'var(--gray)';
       const issueClass = STATUS_CLASS[issueStatus] || 'sb-w';
       const issueOverdue = issue.end && issue.end < todayStr && issueStatus !== 'Concluída';
@@ -1715,6 +1582,13 @@ window.toggleExternalMilestone = function(encodedId) {
 /* ─── RENDER (MACRO) ─────────────────────────────────────────────────────── */
 function renderMacro() {
   if (!document.getElementById('macroFrom').value) setDefaultMacroFilters();
+  const phaseFilterEl = document.getElementById('macroPhaseFilter');
+  if (phaseFilterEl && phaseFilterEl.options.length !== phases.length + 1) {
+    const cur = phaseFilterEl.value;
+    phaseFilterEl.innerHTML = '<option value="">Toda fase</option>' +
+      phases.map(p => `<option value="${escAttr(p.id)}">${esc(p.name)}</option>`).join('');
+    phaseFilterEl.value = cur;
+  }
   buildTimeline('macroFrom','macroTo','macroTlHeader');
   const mss     = applyMacroFilters();
   const countEl = document.getElementById('macroCount');
@@ -1722,7 +1596,7 @@ function renderMacro() {
   renderSummaryMacro(mss);
   const body = document.getElementById('macroBody');
   if (!mss.length) {
-    body.innerHTML='<tr><td colspan="7" class="no-data">Nenhuma milestone cadastrada. Clique em ⊞ Milestones.</td></tr>'; return;
+    body.innerHTML='<tr><td colspan="7" class="no-data">Nenhuma sprint cadastrada. Clique em ⊞ Sprints.</td></tr>'; return;
   }
   const todayStr = fmt(TODAY);
   body.innerHTML = mss.map(ms => {
@@ -1732,11 +1606,17 @@ function renderMacro() {
     const sClass  = STATUS_CLASS[status]||'sb-w';
     const isOverdue = ms.end && ms.end < todayStr && status !== 'Concluída';
     const barHTML = buildBarHTML(ms.start, ms.end, status, displayPct, macroTimeline, isOverdue);
+    const period = periods.find(p => p.id === ms.periodId);
+    const phase  = period ? phases.find(ph => ph.id === period.phaseId) : null;
+    const phaseBadge = (phase || period)
+      ? `<span class="issue-ms-tag" style="background:${(phase?.color||'var(--blue)')}20;color:${phase?.color||'var(--blue)'}">${phase?esc(phase.name):''}${phase&&period?' — ':''}${period?esc(period.name):''}</span>`
+      : '';
     return `<tr data-ms-id="${ms.id}" class="ms-row" onclick="enterDrill('${ms.id}')">
       <td style="width:32px"><span class="ms-color-dot" style="background:${color}"></span></td>
       <td>
         <span class="ms-name">${esc(ms.name)}</span>
         <span class="ms-issue-count">${ms.issueIids?.length||0} issues</span>
+        ${phaseBadge ? `<div class="issue-meta-tags">${phaseBadge}</div>` : ''}
       </td>
       <td class="date-cell">${fmtBR(ms.start)}</td>
       <td class="date-cell ${isOverdue?'overdue':''}">${fmtBR(ms.end)}</td>
@@ -1767,9 +1647,9 @@ function getIssuesForMilestone(ms) {
 
 function getCompletedIssuesForMilestone(ms) {
   return getIssuesForMilestone(ms)
-    .filter(issue => effectiveStatus(issue) === 'Concluída')
+    .filter(issue => issue.status === 'Concluída')
     .sort((a,b) =>
-      (progress[b.iid]?.updatedAt || '').localeCompare(progress[a.iid]?.updatedAt || '') ||
+      String(b.completedAt?.toMillis?.() || 0).localeCompare(String(a.completedAt?.toMillis?.() || 0)) ||
       (b.end || '').localeCompare(a.end || '') ||
       Number(b.iid) - Number(a.iid)
     );
@@ -1811,8 +1691,8 @@ function renderSprintHistory(ms) {
       </div>`;
     }
     const issue = row.issue;
-    const doneAt = progress[issue.iid]?.updatedAt
-      ? new Date(progress[issue.iid].updatedAt).toLocaleDateString('pt-BR')
+    const doneAt = issue.completedAt?.toDate
+      ? issue.completedAt.toDate().toLocaleDateString('pt-BR')
       : '';
     const title = issue.url
       ? `<a href="${esc(issue.url)}" target="_blank">${esc(issue.title)}</a>`
@@ -1844,26 +1724,21 @@ function getMsProgress(ms) {
   if (hasLinkedIssues) {
     const linked = allIssues.filter(i => ms.issueIids.map(Number).includes(Number(i.iid)));
     if (linked.length)
-      autoProgress = Math.round(linked.reduce((s,i) => s+effectivePct(i), 0) / linked.length);
+      autoProgress = Math.round(linked.reduce((s,i) => s+(i.pct||0), 0) / linked.length);
   }
-  const savedManual   = progress[`ms_${ms.id}`]?.pct ?? null;
+  const savedManual   = ms.manualProgressPct ?? null;
   const manualOverride = hasLinkedIssues ? null : savedManual;
   const status = ms.status || 'Não iniciada';
   return {autoProgress, manualOverride, status};
 }
 
 /* ─── DRAG PROGRESS ──────────────────────────────────────────────────────── */
-window.changeStatus = function(iid, val, sel) {
-  if (!progress[iid]) progress[iid] = {pct:0};
-  progress[iid].status    = val;
-  progress[iid].projectId = activeProjectId;
-  progress[iid].updatedAt = new Date().toISOString();
-  if (val==='Concluída') { progress[iid].pct=100; }
-  else if (progress[iid].pct===100) { progress[iid].pct=90; }
-  // Atualiza flag de milestone interna
-  const linkedMs = internalMilestones.find(m => (m.issueIids||[]).map(Number).includes(Number(iid)));
-  if (linkedMs) progress[iid].internalMilestoneId = linkedMs.id;
-  saveProgress(); saveToCentralData(); render();
+window.changeStatus = function(taskId, val, sel) {
+  const task = allIssues.find(t => t.id === taskId);
+  const patch = { status: val };
+  if (val === 'Concluída') patch.pct = 100;
+  else if ((task?.pct||0) === 100) patch.pct = 90;
+  updateTask(taskId, patch);
 };
 
 /* Altera o status de uma milestone interna diretamente na grade (sem abrir o modal) */
@@ -1874,65 +1749,54 @@ window.changeMsStatus = function(msId, val, sel) {
   if (val === 'Concluída') {
     // Status concluído manualmente também fixa o progresso em 100%,
     // igual ao comportamento já existente para issues individuais.
-    if (!progress[`ms_${msId}`]) progress[`ms_${msId}`] = {};
-    progress[`ms_${msId}`].pct       = 100;
-    progress[`ms_${msId}`].projectId = activeProjectId;
-    progress[`ms_${msId}`].updatedAt = new Date().toISOString();
+    internalMilestones[idx].manualProgressPct = 100;
   }
-  saveMilestonesLocal(); saveProgress(); saveToCentralData(); renderMacro();
+  saveMilestonesLocal(); saveToCentralData(); renderMacro();
 };
 
-function makeDrag(iid, getX, el) {
+function makeDrag(taskId, el) {
   const track = el;
   return function onMove(x) {
     const rect = track.getBoundingClientRect();
     const p    = Math.round(Math.min(100, Math.max(0, (x-rect.left)/rect.width*100)));
-    if (!progress[iid]) progress[iid] = {};
-    progress[iid].pct       = p;
-    progress[iid].projectId = activeProjectId;
-    let status = progress[iid].status || 'Andamento';
+    const task = allIssues.find(t => t.id === taskId);
+    let status = task?.status || 'Andamento';
     if (p===100) status='Concluída';
     else if (p<100 && status==='Concluída') status='Andamento';
-    progress[iid].status = status;
-    // flag milestone interna
-    const linkedMs = internalMilestones.find(m => (m.issueIids||[]).map(Number).includes(Number(iid)));
-    if (linkedMs) progress[iid].internalMilestoneId = linkedMs.id;
-    updateProgUI_Minimal(rowOf(iid), p, status);
+    updateProgUI_Minimal(rowOf(taskId), p, status);
+    return { p, status };
   };
 }
 
-window.startDrag = function(e, iid) {
+window.startDrag = function(e, taskId) {
   e.preventDefault();
-  const onMove = makeDrag(iid, ev => ev.clientX, e.currentTarget);
+  const onMove = makeDrag(taskId, e.currentTarget);
+  let last = null;
+  const mv = ev => { last = onMove(ev.clientX); };
   const onUp = () => {
-    if (progress[iid]) progress[iid].updatedAt = new Date().toISOString();
-    saveProgress(); saveToCentralData(); render();
+    if (last) updateTask(taskId, { pct: last.p, status: last.status });
     document.removeEventListener('mousemove', mv);
     document.removeEventListener('mouseup', onUp);
   };
-  const mv = ev => onMove(ev.clientX);
-  onMove(e.clientX);
+  mv(e);
   document.addEventListener('mousemove', mv);
   document.addEventListener('mouseup', onUp);
 };
-window.startDragTouch = function(e, iid) {
+window.startDragTouch = function(e, taskId) {
   const track = e.currentTarget;
+  let last = null;
   const onMove = ev => {
     const t = ev.touches[0];
     const rect = track.getBoundingClientRect();
     const p = Math.round(Math.min(100,Math.max(0,(t.clientX-rect.left)/rect.width*100)));
-    if (!progress[iid]) progress[iid]={};
-    progress[iid].pct=p; progress[iid].projectId=activeProjectId;
-    let status=progress[iid].status||'Andamento';
+    const task = allIssues.find(x => x.id === taskId);
+    let status = task?.status || 'Andamento';
     if (p===100) status='Concluída'; else if (p<100&&status==='Concluída') status='Andamento';
-    progress[iid].status=status;
-    const linkedMs=internalMilestones.find(m=>(m.issueIids||[]).map(Number).includes(Number(iid)));
-    if (linkedMs) progress[iid].internalMilestoneId=linkedMs.id;
-    updateProgUI_Minimal(rowOf(iid),p,status);
+    last = { p, status };
+    updateProgUI_Minimal(rowOf(taskId), p, status);
   };
-  const onEnd=()=>{
-    if(progress[iid]) progress[iid].updatedAt=new Date().toISOString();
-    saveProgress(); saveToCentralData(); render();
+  const onEnd = () => {
+    if (last) updateTask(taskId, { pct: last.p, status: last.status });
     document.removeEventListener('touchmove',onMove);
     document.removeEventListener('touchend',onEnd);
   };
@@ -1944,23 +1808,29 @@ window.startMsDrag = function(e, msId) {
   e.preventDefault();
   const ms = internalMilestones.find(m=>m.id===msId);
   if (ms?.issueIids?.length) {
-    // Progresso é automático (vem das issues) — arrasto manual desabilitado.
+    // Progresso é automático (vem das tasks) — arrasto manual desabilitado.
     flashAutoProgressHint(msId);
     return;
   }
   const track = e.currentTarget;
+  let lastP = null;
   const onMove = ev => {
     const rect = track.getBoundingClientRect();
     const p = Math.round(Math.min(100,Math.max(0,(ev.clientX-rect.left)/rect.width*100)));
-    if (!progress[`ms_${msId}`]) progress[`ms_${msId}`]={};
-    progress[`ms_${msId}`].pct=p; progress[`ms_${msId}`].projectId=activeProjectId;
+    lastP = p;
     const fill=track.querySelector('.prog-fill'), label=track.querySelector('.prog-label');
     const color=ms?.color||'var(--blue)';
     if(fill){fill.style.width=p+'%';fill.style.background=color;}
     if(label) label.textContent=p+'%';
   };
-  const onUp=()=>{ saveProgress(); saveToCentralData(); renderMacro();
-    document.removeEventListener('mousemove',onMove); document.removeEventListener('mouseup',onUp); };
+  const onUp=()=>{
+    if (lastP !== null) {
+      const idx = internalMilestones.findIndex(m=>m.id===msId);
+      if (idx !== -1) internalMilestones[idx] = { ...internalMilestones[idx], manualProgressPct: lastP };
+    }
+    saveMilestonesLocal(); saveToCentralData(); renderMacro();
+    document.removeEventListener('mousemove',onMove); document.removeEventListener('mouseup',onUp);
+  };
   onMove(e);
   document.addEventListener('mousemove',onMove); document.addEventListener('mouseup',onUp);
 };
@@ -1971,16 +1841,22 @@ window.startMsDragTouch = function(e, msId) {
     return;
   }
   const track=e.currentTarget;
+  let lastP = null;
   const onMove=ev=>{
     const t=ev.touches[0], rect=track.getBoundingClientRect();
     const p=Math.round(Math.min(100,Math.max(0,(t.clientX-rect.left)/rect.width*100)));
-    if(!progress[`ms_${msId}`]) progress[`ms_${msId}`]={};
-    progress[`ms_${msId}`].pct=p; progress[`ms_${msId}`].projectId=activeProjectId;
+    lastP = p;
     const fill=track.querySelector('.prog-fill'), label=track.querySelector('.prog-label');
     if(fill) fill.style.width=p+'%'; if(label) label.textContent=p+'%';
   };
-  const onEnd=()=>{ saveProgress(); saveToCentralData(); renderMacro();
-    document.removeEventListener('touchmove',onMove); document.removeEventListener('touchend',onEnd); };
+  const onEnd=()=>{
+    if (lastP !== null) {
+      const idx = internalMilestones.findIndex(m=>m.id===msId);
+      if (idx !== -1) internalMilestones[idx] = { ...internalMilestones[idx], manualProgressPct: lastP };
+    }
+    saveMilestonesLocal(); saveToCentralData(); renderMacro();
+    document.removeEventListener('touchmove',onMove); document.removeEventListener('touchend',onEnd);
+  };
   document.addEventListener('touchmove',onMove,{passive:false});
   document.addEventListener('touchend',onEnd);
 };
@@ -2001,6 +1877,14 @@ window.openMsModal = function() {
   document.getElementById('msModal').style.display='';
   document.getElementById('msModalBackdrop').style.display='';
 };
+function populateMsPeriodSelect(selectedPeriodId) {
+  const sel = document.getElementById('msPeriod');
+  if (!sel) return;
+  sel.innerHTML = '<option value="">(sem milestone)</option>' + periods.map(p => {
+    const phaseName = phases.find(ph => ph.id === p.phaseId)?.name || '—';
+    return `<option value="${escAttr(p.id)}" ${p.id===selectedPeriodId?'selected':''}>${esc(phaseName)} — ${esc(p.name)}</option>`;
+  }).join('');
+}
 window.openMsFormModal = function(id) {
   if (!canEditMilestones(userProfile)) return;
   clearMsSaveFeedback();
@@ -2013,11 +1897,13 @@ window.openMsFormModal = function(id) {
     selectMsColor(ms.color);
     document.getElementById('msStatus').value = ms.status||'Não iniciada';
     document.getElementById('msHistory').value = ms.history||'';
+    populateMsPeriodSelect(ms.periodId||'');
     selectedIssueIids = new Set((ms.issueIids||[]).map(Number));
-    document.getElementById('msFormTitle').textContent='Editar Milestone';
+    document.getElementById('msFormTitle').textContent='Editar Sprint';
   } else {
     editingMsId=null; clearMsForm();
-    document.getElementById('msFormTitle').textContent='Nova Milestone';
+    populateMsPeriodSelect('');
+    document.getElementById('msFormTitle').textContent='Nova Sprint';
   }
   renderMsColorPalette();
   populateIssuePicker(); updatePickerCount();
@@ -2098,7 +1984,7 @@ function renderMsList() {
 }
 window.editMilestone   = id => openMsFormModal(id);
 window.deleteMilestone = function(id) {
-  if (!confirm('Remover esta milestone?')) return;
+  if (!confirm('Remover esta sprint?')) return;
   internalMilestones=internalMilestones.filter(m=>m.id!==id);
   saveMilestonesLocal(); saveToCentralData(); renderMsList();
   if (currentView==='macro') renderMacro();
@@ -2113,7 +1999,8 @@ window.saveMilestone = async function() {
     : MS_COLOR_POOL[0];
   const status = document.getElementById('msStatus').value;
   const history = document.getElementById('msHistory').value.trim();
-  if (!name)      { alert('Informe o nome da milestone.'); return; }
+  const periodId = document.getElementById('msPeriod')?.value || null;
+  if (!name)      { alert('Informe o nome da sprint.'); return; }
   if (!start)     { alert('Informe a data de início.'); return; }
   if (!end)       { alert('Informe a data de fim.'); return; }
   if (end<start)  { alert('A data de fim não pode ser anterior ao início.'); return; }
@@ -2123,32 +2010,30 @@ window.saveMilestone = async function() {
     const idx = internalMilestones.findIndex(m=>m.id===editingMsId);
     if (idx!==-1) {
       internalMilestones[idx] = mergeMilestoneIssueSnapshots({
-        ...internalMilestones[idx], name, start, end, color, status, history
+        ...internalMilestones[idx], name, start, end, color, status, history, periodId
       }, issueIids);
     }
   } else {
     internalMilestones.push(mergeMilestoneIssueSnapshots({
-      id: savedMsId, name, start, end, color, status, history, projectId: activeProjectId
+      id: savedMsId, name, start, end, color, status, history, periodId, projectId: activeProjectId
     }, issueIids));
   }
-  // Atualiza flag projectId + internalMilestoneId nas issues vinculadas
+  // Atualiza internalMilestoneId nas tasks vinculadas (Firestore)
   issueIids.forEach(iid => {
-    if (!progress[iid]) progress[iid]={pct:0,status:'Andamento'};
-    progress[iid].projectId          = activeProjectId;
-    progress[iid].internalMilestoneId= savedMsId;
-    if (!progress[iid].updatedAt) progress[iid].updatedAt=new Date().toISOString();
+    const task = allIssues.find(t => Number(t.iid) === Number(iid));
+    if (task) updateTask(task.id, { internalMilestoneId: savedMsId });
   });
   try {
     if (saveBtn) {
       saveBtn.disabled = true;
       saveBtn.textContent = 'Salvando...';
     }
-    saveMilestonesLocal(); saveProgress(); await saveToCentralData();
+    saveMilestonesLocal(); await saveToCentralData();
     closeMsFormModal(); clearMsForm(); renderMsList();
     setDefaultMacroFilters();
     if (currentView==='macro') renderMacro();
     if (currentView==='drill' && drillMsId === savedMsId) enterDrill(savedMsId);
-    showMsSaveFeedback('Milestone salva.');
+    showMsSaveFeedback('Sprint salva.');
   } catch(e) {
     console.error('Erro ao salvar milestone:', e);
     showMsSaveFeedback('Erro ao salvar.', 'err');
@@ -2164,7 +2049,7 @@ window.saveMilestone = async function() {
 function populateIssuePicker() {
   const picker=document.getElementById('issuePicker'); picker.innerHTML='';
   if (!allIssues.length) {
-    picker.innerHTML='<p class="picker-empty">Carregue as issues da API primeiro (botão ▶ Carregar).</p>'; return;
+    picker.innerHTML='<p class="picker-empty">Nenhuma task cadastrada ainda — crie tasks no Kanban primeiro.</p>'; return;
   }
   const search=(document.getElementById('issuePickerSearch')?.value||'').toLowerCase();
   const shown=allIssues.filter(i=>!search||String(i.iid).includes(search)||i.title.toLowerCase().includes(search));
@@ -2195,13 +2080,14 @@ function renderProjectSelector() {
   const container = document.getElementById('projectSelectorWrap');
   if (!container) return;
 
-  if (!projects.length) {
+  const visible = projects.filter(p => !p.archived);
+  if (!visible.length) {
     container.innerHTML = `<span class="proj-selector-empty">Nenhum projeto cadastrado</span>`;
     return;
   }
-  container.innerHTML = projects.map(p => `
+  container.innerHTML = visible.map(p => `
     <button class="proj-tab ${p.id===activeProjectId?'active':''}"
-            onclick="switchProject('${p.id}')" title="${esc(p.milestone||'')}">
+            onclick="switchProject('${p.id}')" title="${esc(p.name||'')}">
       ${esc(p.name)}
     </button>`).join('');
 }
@@ -2209,14 +2095,11 @@ function renderProjectSelector() {
 /* ─── CONFIG MODAL ────────────────────────────────────────────────────────── */
 window.openCfgModal = function() {
   if (!canAccessConfig(userProfile)) return;
-  // Preenche com projeto ativo ou config global
-  const cfg = loadCfg();
-  document.getElementById('cfgToken').value     = cfg.token||'';
-  document.getElementById('cfgUrl').value       = cfg.url||DEFAULT_CFG.url;
-  document.getElementById('cfgGroup').value     = cfg.group||DEFAULT_CFG.group;
-  document.getElementById('cfgMilestone').value = cfg.milestone||DEFAULT_CFG.milestone;
-  // Lista de projetos no modal
   renderProjectList();
+  renderMigrationButton();
+  renderBacklogImportButton();
+  const archBtn = document.getElementById('btnArchivedProjects');
+  if (archBtn) archBtn.style.display = userProfile?.role === 'admin' ? '' : 'none';
   document.getElementById('cfgModal').style.display='';
   document.getElementById('cfgModalBackdrop').style.display='';
 };
@@ -2228,19 +2111,23 @@ window.closeCfgModal = function() {
 function renderProjectList() {
   const list = document.getElementById('cfgProjectList');
   if (!list) return;
-  if (!projects.length) {
+  const visible = projects.filter(p => !p.archived);
+  if (!visible.length) {
     list.innerHTML='<p class="modal-cfg-hint">Nenhum projeto cadastrado ainda.</p>'; return;
   }
-  list.innerHTML = projects.map(p => `
+  list.innerHTML = visible.map(p => `
     <div class="cfg-proj-item ${p.id===activeProjectId?'cfg-proj-active':''}">
       <div class="cfg-proj-info">
         <span class="cfg-proj-name">${esc(p.name)}</span>
-        <span class="cfg-proj-ms">${esc(p.milestone||'(sem milestone)')}</span>
+        <span class="cfg-proj-ms">${(p.kanbanColumns||[]).length} coluna(s) no Kanban</span>
       </div>
       <div class="cfg-proj-actions">
         <button class="btn" onclick="editProject('${p.id}')">✎</button>
+        <button class="btn" onclick="openKanbanColumnsModal('${p.id}')">⊟ Colunas</button>
+        ${p.id===activeProjectId ? `<button class="btn" onclick="openTagsModal()">🏷 Tags</button>` : ''}
         ${p.id!==activeProjectId
-          ? `<button class="btn btn-danger" onclick="deleteProject('${p.id}')">✕</button>`
+          ? `<button class="btn" onclick="archiveProject('${p.id}')">🗄</button>
+             <button class="btn btn-danger" onclick="deleteProject('${p.id}')">✕</button>`
           : '<span class="cfg-proj-badge">ativo</span>'}
       </div>
     </div>`).join('');
@@ -2249,10 +2136,6 @@ function renderProjectList() {
 window.editProject = function(id) {
   const p = projects.find(x=>x.id===id); if(!p) return;
   document.getElementById('cfgProjEditId').value   = p.id;
-  document.getElementById('cfgToken').value         = p.token||'';
-  document.getElementById('cfgUrl').value           = p.url||DEFAULT_CFG.url;
-  document.getElementById('cfgGroup').value         = p.group||DEFAULT_CFG.group;
-  document.getElementById('cfgMilestone').value     = p.milestone||'';
   document.getElementById('cfgProjName').value      = p.name||'';
   document.getElementById('cfgProjFormTitle').textContent = 'Editar Projeto';
   document.getElementById('cfgProjForm').style.display='';
@@ -2262,91 +2145,43 @@ window.deleteProject = function(id) {
   if (!confirm('Remover este projeto e todos os dados associados?')) return;
   projects = projects.filter(p=>p.id!==id);
   // Limpa dados locais do projeto removido
-  localStorage.removeItem(`${STORE_PROG}_${id}`);
   localStorage.removeItem(`gantt_milestones_v1_${id}`);
   saveProjectsLocal();
   renderProjectList();
   renderProjectSelector();
 };
 
-window.saveCfgOnly = function() {
-  const editId = document.getElementById('cfgProjEditId')?.value?.trim();
-  const name    = document.getElementById('cfgProjName').value.trim();
-  const token   = document.getElementById('cfgToken').value.trim();
-  const url     = document.getElementById('cfgUrl').value.trim().replace(/\/$/, '');
-  const group   = document.getElementById('cfgGroup').value.trim();
-  const milestone = document.getElementById('cfgMilestone').value.trim();
-
-  if (!name)  { alert('Informe o nome do projeto.'); return; }
-  if (!token) { alert('Informe o Token do GitLab.'); return; }
-
-  // Pega firebaseConfig do projeto ativo ou do __API_CONFIG__
-  const existingFirebase = getActiveProject()?.firebaseConfig ||
-    (window.__API_CONFIG__?.firebaseConfig?.apiKey !== 'SUA_API_KEY'
-      ? window.__API_CONFIG__?.firebaseConfig : null);
-
-  if (editId) {
-    // Editar projeto existente
-    const idx = projects.findIndex(p=>p.id===editId);
-    if (idx!==-1) {
-      projects[idx] = { ...projects[idx], name, token, url, group, milestone };
-    }
-  } else {
-    // Salvar config no projeto ativo (se houver) ou criar novo
-    if (activeProjectId) {
-      const idx = projects.findIndex(p=>p.id===activeProjectId);
-      if (idx!==-1) { projects[idx]={...projects[idx],name,token,url,group,milestone}; }
-    } else {
-      // Não há projeto ativo — só salva como legado no localStorage
-      localStorage.setItem(STORE_CFG, JSON.stringify({token,url,group,milestone}));
-      closeCfgModal(); loadFromAPI(); return;
-    }
-  }
-  saveProjectsLocal();
-  document.getElementById('cfgProjEditId').value='';
-  document.getElementById('cfgProjForm').style.display='none';
-  renderProjectList(); renderProjectSelector(); updateProjectBadge();
-  closeCfgModal();
-  initFirebase(getActiveProject()?.firebaseConfig||null);
-  loadFromAPI();
-};
-
 window.openNewProjectForm = function() {
   document.getElementById('cfgProjEditId').value='';
   document.getElementById('cfgProjName').value='';
-  document.getElementById('cfgToken').value='';
-  document.getElementById('cfgUrl').value=DEFAULT_CFG.url;
-  document.getElementById('cfgGroup').value=DEFAULT_CFG.group;
-  document.getElementById('cfgMilestone').value='';
   document.getElementById('cfgProjFormTitle').textContent='Novo Projeto';
   document.getElementById('cfgProjForm').style.display='';
 };
 
 window.saveNewProject = function() {
-  const name      = document.getElementById('cfgProjName').value.trim();
-  const token     = document.getElementById('cfgToken').value.trim();
-  const url       = document.getElementById('cfgUrl').value.trim().replace(/\/$/, '');
-  const group     = document.getElementById('cfgGroup').value.trim();
-  const milestone = document.getElementById('cfgMilestone').value.trim();
-  const editId    = document.getElementById('cfgProjEditId')?.value?.trim();
+  const name   = document.getElementById('cfgProjName').value.trim();
+  const editId = document.getElementById('cfgProjEditId')?.value?.trim();
 
-  if (!name)  { alert('Informe o nome do projeto.'); return; }
-  if (!token) { alert('Informe o Token do GitLab.'); return; }
+  if (!name) { alert('Informe o nome do projeto.'); return; }
 
-  // Pega firebase do projeto ativo atual para reutilizar
+  // Pega firebase do projeto ativo atual (ou global) para reutilizar
   const existingFirebase = getActiveProject()?.firebaseConfig ||
     (window.__API_CONFIG__?.firebaseConfig?.apiKey !== 'SUA_API_KEY'
       ? window.__API_CONFIG__?.firebaseConfig : null);
 
   if (editId) {
     const idx=projects.findIndex(p=>p.id===editId);
-    if (idx!==-1) projects[idx]={...projects[idx],name,token,url,group,milestone};
+    if (idx!==-1) projects[idx]={...projects[idx],name};
   } else {
     const id='proj_'+Date.now();
-    projects.push({id,name,token,url,group,milestone,firebaseConfig:existingFirebase});
+    projects.push({
+      id, name, firebaseConfig: existingFirebase,
+      kanbanColumns: DEFAULT_KANBAN_COLUMNS.map(c => ({...c})),
+      tags: [], members: [], archived: false,
+    });
     // Muda para o novo projeto automaticamente
     activeProjectId=id;
-    loadProgress(); loadMilestonesLocal(); allIssues=[];
+    loadMilestonesLocal(); allIssues=[];
     initFirebase(existingFirebase);
   }
 
@@ -2355,7 +2190,7 @@ window.saveNewProject = function() {
   document.getElementById('cfgProjForm').style.display='none';
   renderProjectList(); renderProjectSelector(); updateProjectBadge();
   closeCfgModal();
-  loadFromAPI();
+  subscribeTasks();
 };
 
 window.cancelProjForm = function() {
@@ -2367,110 +2202,767 @@ window.newProject = function() {
   openNewProjectForm();
 };
 
-/* ─── CREDENTIALS ─────────────────────────────────────────────────────────── */
-async function loadCredentials() {
-  let apiCfg = window.__API_CONFIG__ || null;
-  let fileCfg = null;
-  try {
-    const resp = await fetch(`config.json?t=${Date.now()}`);
-    if (resp.ok) fileCfg = await resp.json();
-  } catch(e) {}
-
-  const cfg  = apiCfg || fileCfg || {};
-  const fCfg = (fileCfg?.firebaseConfig?.apiKey && fileCfg.firebaseConfig.apiKey!=='SUA_API_KEY')
-    ? fileCfg.firebaseConfig
-    : (apiCfg?.firebaseConfig?.apiKey && apiCfg.firebaseConfig.apiKey!=='SUA_API_KEY')
-      ? apiCfg.firebaseConfig : null;
-
-  const finalCfg = {
-    token: cfg.token||'', url: cfg.url||'https://gitlab.4mti.com.br',
-    group: cfg.group||'', milestone: cfg.milestone||'', firebaseConfig: fCfg,
-  };
-
-  // Se não há projetos ainda (nem local nem na nuvem), cria o projeto padrão
-  // com a config do arquivo, herdando o mesmo firebaseConfig "global".
-  if (!projects.length && finalCfg.token) {
-    const id = 'proj_default';
-    projects = [{
-      id, name: 'EPC',
-      token: finalCfg.token, url: finalCfg.url,
-      group: finalCfg.group, milestone: finalCfg.milestone,
-      firebaseConfig: fCfg,
-    }];
-    activeProjectId = id;
-    saveProjectsLocal();
-  } else if (!activeProjectId && projects.length) {
-    activeProjectId = projects[0].id;
-    saveProjectsLocal();
-  }
-
-  const activeProjCfg = getActiveProject() || finalCfg;
-  document.getElementById('cfgToken').value     = activeProjCfg.token||'';
-  document.getElementById('cfgUrl').value       = activeProjCfg.url||DEFAULT_CFG.url;
-  document.getElementById('cfgGroup').value     = activeProjCfg.group||DEFAULT_CFG.group;
-  document.getElementById('cfgMilestone').value = activeProjCfg.milestone||DEFAULT_CFG.milestone;
-
-  return { ...finalCfg, ...activeProjCfg };
+/* ─── MODAL: COLUNAS DO KANBAN (configurável por projeto) ────────────────── */
+let _kanbanColumnsTargetProjectId = null;
+window.openKanbanColumnsModal = function(projectId) {
+  _kanbanColumnsTargetProjectId = projectId || activeProjectId;
+  renderKanbanColumnsList();
+  document.getElementById('kanbanColumnsModal').style.display='';
+  document.getElementById('kanbanColumnsModalBackdrop').style.display='';
+};
+window.closeKanbanColumnsModal = function() {
+  document.getElementById('kanbanColumnsModal').style.display='none';
+  document.getElementById('kanbanColumnsModalBackdrop').style.display='none';
+};
+function renderKanbanColumnsList() {
+  const list = document.getElementById('kanbanColumnsList');
+  const proj = projects.find(p => p.id === _kanbanColumnsTargetProjectId);
+  if (!list || !proj) return;
+  const cols = proj.kanbanColumns || [];
+  list.innerHTML = cols.length ? cols.map((c,i) => `
+    <div class="ms-list-item">
+      <span class="ms-list-dot" style="background:${esc(c.color||'var(--blue)')}"></span>
+      <div class="ms-list-info">
+        <input type="text" value="${escAttr(c.name)}" style="width:100%;margin-bottom:4px"
+          onchange="renameKanbanColumn(${i}, this.value)" />
+        <span class="ms-list-meta">
+          <label><input type="checkbox" ${c.isDoneColumn?'checked':''} onchange="toggleKanbanColumnDone(${i}, this.checked)" /> é a coluna de "concluído"</label>
+        </span>
+      </div>
+      <div class="ms-list-actions">
+        <button class="btn" onclick="moveKanbanColumn(${i},-1)">↑</button>
+        <button class="btn" onclick="moveKanbanColumn(${i},1)">↓</button>
+        <button class="btn btn-danger" onclick="deleteKanbanColumn(${i})">✕</button>
+      </div>
+    </div>`).join('') : '<p class="modal-empty">Nenhuma coluna — adicione a primeira abaixo.</p>';
 }
+function _saveKanbanColumns(cols) {
+  const idx = projects.findIndex(p => p.id === _kanbanColumnsTargetProjectId);
+  if (idx === -1) return;
+  projects[idx] = { ...projects[idx], kanbanColumns: cols.map((c,i) => ({...c, order:i})) };
+  saveProjectsLocal();
+  renderKanbanColumnsList();
+  if (currentView === 'kanban') renderKanban();
+}
+window.renameKanbanColumn = function(i, name) {
+  const proj = projects.find(p => p.id === _kanbanColumnsTargetProjectId);
+  const cols = [...(proj?.kanbanColumns||[])]; if (!cols[i]) return;
+  cols[i] = { ...cols[i], name }; _saveKanbanColumns(cols);
+};
+window.toggleKanbanColumnDone = function(i, checked) {
+  const proj = projects.find(p => p.id === _kanbanColumnsTargetProjectId);
+  const cols = [...(proj?.kanbanColumns||[])]; if (!cols[i]) return;
+  cols[i] = { ...cols[i], isDoneColumn: checked }; _saveKanbanColumns(cols);
+};
+window.moveKanbanColumn = function(i, dir) {
+  const proj = projects.find(p => p.id === _kanbanColumnsTargetProjectId);
+  const cols = [...(proj?.kanbanColumns||[])];
+  const j = i + dir; if (j<0 || j>=cols.length) return;
+  [cols[i], cols[j]] = [cols[j], cols[i]]; _saveKanbanColumns(cols);
+};
+window.deleteKanbanColumn = function(i) {
+  const proj = projects.find(p => p.id === _kanbanColumnsTargetProjectId);
+  const cols = [...(proj?.kanbanColumns||[])];
+  if (cols.length <= 1) { alert('O board precisa de pelo menos 1 coluna.'); return; }
+  if (!confirm('Remover esta coluna? Tasks nela ficam sem coluna até serem movidas.')) return;
+  cols.splice(i,1); _saveKanbanColumns(cols);
+};
+window.addKanbanColumn = function() {
+  const proj = projects.find(p => p.id === _kanbanColumnsTargetProjectId);
+  const cols = [...(proj?.kanbanColumns||[])];
+  cols.push({ id: 'col_'+Date.now(), name: 'Nova coluna', color: 'var(--blue)', order: cols.length, isDoneColumn:false });
+  _saveKanbanColumns(cols);
+};
+
+/* ─── MODAL: TAGS (cadastro pelo admin, por projeto) ─────────────────────── */
+const TAG_COLOR_POOL = MS_COLOR_POOL;
+window.openTagsModal = function() {
+  renderTagsList();
+  document.getElementById('tagsModal').style.display='';
+  document.getElementById('tagsModalBackdrop').style.display='';
+};
+window.closeTagsModal = function() {
+  document.getElementById('tagsModal').style.display='none';
+  document.getElementById('tagsModalBackdrop').style.display='none';
+};
+function renderTagsList() {
+  const list = document.getElementById('tagsList');
+  const proj = getActiveProject();
+  if (!list || !proj) return;
+  const tags = proj.tags || [];
+  list.innerHTML = tags.length ? tags.map((t,i) => `
+    <div class="ms-list-item">
+      <span class="ms-list-dot" style="background:${esc(t.color||'var(--blue)')}"></span>
+      <div class="ms-list-info">
+        <input type="text" value="${escAttr(t.name)}" style="width:100%" onchange="renameTag(${i}, this.value)" />
+      </div>
+      <div class="ms-list-actions">
+        <div class="color-palette">${TAG_COLOR_POOL.map(c => `<button type="button" class="color-swatch ${c===t.color?'selected':''}" style="background:${c}" onclick="recolorTag(${i},'${c}')"></button>`).join('')}</div>
+        <button class="btn btn-danger" onclick="deleteTag(${i})">✕</button>
+      </div>
+    </div>`).join('') : '<p class="modal-empty">Nenhuma tag cadastrada — adicione a primeira abaixo.</p>';
+}
+function _saveTags(tags) {
+  const idx = projects.findIndex(p => p.id === activeProjectId);
+  if (idx === -1) return;
+  projects[idx] = { ...projects[idx], tags };
+  saveProjectsLocal();
+  renderTagsList();
+  render(); if (currentView==='kanban') renderKanban();
+}
+window.renameTag = function(i, name) {
+  const tags = [...(getActiveProject()?.tags||[])]; if (!tags[i]) return;
+  tags[i] = { ...tags[i], name }; _saveTags(tags);
+};
+window.recolorTag = function(i, color) {
+  const tags = [...(getActiveProject()?.tags||[])]; if (!tags[i]) return;
+  tags[i] = { ...tags[i], color }; _saveTags(tags);
+};
+window.deleteTag = function(i) {
+  const tags = [...(getActiveProject()?.tags||[])];
+  if (!confirm('Remover esta tag? Ela será desvinculada das tasks que a usavam.')) return;
+  const removed = tags.splice(i,1)[0];
+  _saveTags(tags);
+  if (removed) allIssues.filter(t => (t.labels||[]).includes(removed.id))
+    .forEach(t => updateTask(t.id, { labels: (t.labels||[]).filter(id => id !== removed.id) }));
+};
+window.addTag = function() {
+  const tags = [...(getActiveProject()?.tags||[])];
+  tags.push({ id: 'tag_'+Date.now(), name: 'Nova tag', color: TAG_COLOR_POOL[tags.length % TAG_COLOR_POOL.length] });
+  _saveTags(tags);
+};
+
+/* ─── MODAL: FASES (nível acima do Milestone) ────────────────────────────── */
+window.openPhasesModal = function() {
+  renderPhasesList();
+  document.getElementById('phasesModal').style.display='';
+  document.getElementById('phasesModalBackdrop').style.display='';
+};
+window.closePhasesModal = function() {
+  document.getElementById('phasesModal').style.display='none';
+  document.getElementById('phasesModalBackdrop').style.display='none';
+};
+function renderPhasesList() {
+  const list = document.getElementById('phasesList');
+  if (!list) return;
+  list.innerHTML = phases.length ? phases.map((p,i) => `
+    <div class="ms-list-item">
+      <span class="ms-list-dot" style="background:${esc(p.color||'var(--blue)')}"></span>
+      <div class="ms-list-info">
+        <input type="text" value="${escAttr(p.name)}" style="width:100%" onchange="renamePhase(${i}, this.value)" />
+      </div>
+      <div class="ms-list-actions">
+        <div class="color-palette">${MS_COLOR_POOL.map(c => `<button type="button" class="color-swatch ${c===p.color?'selected':''}" style="background:${c}" onclick="recolorPhase(${i},'${c}')"></button>`).join('')}</div>
+        <button class="btn btn-danger" onclick="deletePhase(${i})">✕</button>
+      </div>
+    </div>`).join('') : '<p class="modal-empty">Nenhuma fase cadastrada — adicione a primeira abaixo.</p>';
+}
+function _savePhases() {
+  saveToCentralData();
+  renderPhasesList();
+  if (currentView==='macro') renderMacro();
+}
+window.renamePhase = function(i, name) { if (!phases[i]) return; phases[i] = {...phases[i], name}; _savePhases(); };
+window.recolorPhase = function(i, color) { if (!phases[i]) return; phases[i] = {...phases[i], color}; _savePhases(); };
+window.deletePhase = function(i) {
+  const removed = phases[i]; if (!removed) return;
+  if (!confirm('Remover esta fase? Milestones vinculados a ela ficam sem fase.')) return;
+  phases.splice(i,1);
+  periods.forEach(p => { if (p.phaseId === removed.id) p.phaseId = null; });
+  _savePhases();
+};
+window.addPhase = function() {
+  phases.push({ id: 'phase_'+Date.now(), name: 'Nova fase', color: MS_COLOR_POOL[phases.length % MS_COLOR_POOL.length], order: phases.length });
+  _savePhases();
+};
+
+/* ─── MODAL: MILESTONES (período — entre Fase e Sprint) ──────────────────── */
+window.openPeriodsModal = function() {
+  renderPeriodsList();
+  document.getElementById('periodsModal').style.display='';
+  document.getElementById('periodsModalBackdrop').style.display='';
+};
+window.closePeriodsModal = function() {
+  document.getElementById('periodsModal').style.display='none';
+  document.getElementById('periodsModalBackdrop').style.display='none';
+};
+function renderPeriodsList() {
+  const list = document.getElementById('periodsList');
+  if (!list) return;
+  list.innerHTML = periods.length ? periods.map((p,i) => `
+    <div class="ms-list-item">
+      <span class="ms-list-dot" style="background:${esc(p.color||'var(--blue)')}"></span>
+      <div class="ms-list-info">
+        <input type="text" value="${escAttr(p.name)}" style="width:100%;margin-bottom:4px" onchange="updatePeriod(${i},'name',this.value)" />
+        <span class="ms-list-meta">
+          <select onchange="updatePeriod(${i},'phaseId',this.value)">
+            <option value="">(sem fase)</option>
+            ${phases.map(ph => `<option value="${escAttr(ph.id)}" ${ph.id===p.phaseId?'selected':''}>${esc(ph.name)}</option>`).join('')}
+          </select>
+          <input type="date" value="${p.start||''}" onchange="updatePeriod(${i},'start',this.value)" />
+          →
+          <input type="date" value="${p.end||''}" onchange="updatePeriod(${i},'end',this.value)" />
+        </span>
+      </div>
+      <div class="ms-list-actions"><button class="btn btn-danger" onclick="deletePeriod(${i})">✕</button></div>
+    </div>`).join('') : '<p class="modal-empty">Nenhum milestone cadastrado — adicione o primeiro abaixo.</p>';
+}
+function _savePeriods() {
+  saveToCentralData();
+  renderPeriodsList();
+  if (currentView==='macro') renderMacro();
+}
+window.updatePeriod = function(i, field, value) { if (!periods[i]) return; periods[i] = {...periods[i], [field]: value || null}; _savePeriods(); };
+window.deletePeriod = function(i) {
+  const removed = periods[i]; if (!removed) return;
+  if (!confirm('Remover este milestone? Sprints vinculados a ele ficam sem milestone.')) return;
+  periods.splice(i,1);
+  internalMilestones.forEach(m => { if (m.periodId === removed.id) m.periodId = null; });
+  saveMilestonesLocal();
+  _savePeriods();
+};
+window.addPeriod = function() {
+  periods.push({ id: 'period_'+Date.now(), name: 'Novo milestone', color: 'var(--blue)', start: null, end: null, phaseId: phases[0]?.id || null });
+  _savePeriods();
+};
+
+/* ─── MODAL: PROJETOS ARQUIVADOS (admin) ─────────────────────────────────── */
+window.openArchivedProjectsModal = function() {
+  if (userProfile?.role !== 'admin') return;
+  renderArchivedProjectsList();
+  document.getElementById('archivedProjectsModal').style.display='';
+  document.getElementById('archivedProjectsModalBackdrop').style.display='';
+};
+window.closeArchivedProjectsModal = function() {
+  document.getElementById('archivedProjectsModal').style.display='none';
+  document.getElementById('archivedProjectsModalBackdrop').style.display='none';
+};
+function renderArchivedProjectsList() {
+  const list = document.getElementById('archivedProjectsList');
+  if (!list) return;
+  const archived = projects.filter(p => p.archived);
+  list.innerHTML = archived.length ? archived.map(p => `
+    <div class="cfg-proj-item">
+      <div class="cfg-proj-info"><span class="cfg-proj-name">${esc(p.name)}</span></div>
+      <div class="cfg-proj-actions">
+        <button class="btn" onclick="unarchiveProject('${p.id}')">↩ Desarquivar</button>
+        <button class="btn btn-danger" onclick="deleteProject('${p.id}'); renderArchivedProjectsList();">✕ Excluir definitivamente</button>
+      </div>
+    </div>`).join('') : '<p class="modal-cfg-hint">Nenhum projeto arquivado.</p>';
+}
+window.archiveProject = function(id) {
+  if (!confirm('Arquivar este projeto? Ele sai da lista principal, mas nada é apagado — pode ser desarquivado depois.')) return;
+  const idx = projects.findIndex(p=>p.id===id); if (idx===-1) return;
+  projects[idx] = { ...projects[idx], archived: true };
+  if (activeProjectId === id) {
+    const next = projects.find(p => !p.archived && p.id !== id);
+    activeProjectId = next ? next.id : null;
+    if (next) switchProject(next.id);
+  }
+  saveProjectsLocal();
+  renderProjectList(); renderProjectSelector(); updateProjectBadge();
+};
+window.unarchiveProject = function(id) {
+  const idx = projects.findIndex(p=>p.id===id); if (idx===-1) return;
+  projects[idx] = { ...projects[idx], archived: false };
+  saveProjectsLocal();
+  renderArchivedProjectsList(); renderProjectList(); renderProjectSelector();
+};
+
+/* ─── KANBAN (board) ──────────────────────────────────────────────────────── */
+function getProjectColumns() {
+  const proj = getActiveProject();
+  return (proj?.kanbanColumns?.length ? proj.kanbanColumns : DEFAULT_KANBAN_COLUMNS)
+    .slice().sort((a,b) => (a.order||0) - (b.order||0));
+}
+
+function memberInitials(email) {
+  if (!email) return '';
+  const m = getActiveProject()?.members?.find(x => x.email === email);
+  const name = m?.displayName || email;
+  return name.charAt(0).toUpperCase();
+}
+
+function renderKanban() {
+  const board = document.getElementById('kanbanBoard');
+  if (!board) return;
+  const cols = getProjectColumns();
+  board.innerHTML = cols.map(col => {
+    const tasks = allIssues
+      .filter(t => (t.columnId || cols[0]?.id) === col.id)
+      .sort((a,b) => (a.order||0) - (b.order||0));
+    const cardsHTML = tasks.map(t => `
+      <div class="kanban-card${t.id===_justDroppedTaskId?' just-dropped':''}" draggable="true" data-task-id="${escAttr(t.id)}"
+           ondragstart="handleCardDragStart(event,'${escAttr(t.id)}')"
+           ondragend="handleCardDragEnd(event)"
+           onclick="openTaskFormModal('${escAttr(t.id)}')">
+        <div class="kanban-card-top">
+          <div class="kanban-card-title">${esc(t.title)}</div>
+          ${t.assigneeEmail ? `<span class="kanban-card-avatar" title="${escAttr(t.assigneeEmail)}">${memberInitials(t.assigneeEmail)}</span>` : ''}
+        </div>
+        ${buildIssueLabelsHTML(t) ? `<div class="issue-meta-tags">${buildIssueLabelsHTML(t)}</div>` : ''}
+        <div class="kanban-card-meta">
+          <span class="iid">#${t.iid}</span>
+          <span class="kanban-badge" style="background:${PRIORITY_COLORS[t.priority]||'var(--gray)'}20;color:${PRIORITY_COLORS[t.priority]||'var(--gray)'}">${esc(t.priority||'Média')}</span>
+          <span class="kanban-badge" style="background:${IMPACT_COLORS[t.impact]||'var(--gray)'}20;color:${IMPACT_COLORS[t.impact]||'var(--gray)'}">Impacto ${esc(t.impact||'Médio')}</span>
+          ${t.points ? `<span class="kanban-card-pts">${t.points} pt</span>` : ''}
+          ${t.end ? `<span class="kanban-card-date">${fmtBR(t.end)}</span>` : ''}
+        </div>
+        <div class="prog-track kanban-card-prog">
+          <div class="prog-fill" style="width:${t.pct||0}%;background:${STATUS_COLORS[t.status]||'var(--gray)'}"></div>
+        </div>
+      </div>`).join('');
+    return `
+      <div class="kanban-column" data-column-id="${escAttr(col.id)}"
+           ondragover="handleColumnDragOver(event)"
+           ondragenter="handleColumnDragEnter(event)" ondragleave="handleColumnDragLeave(event)"
+           ondrop="handleColumnDrop(event,'${escAttr(col.id)}')">
+        <div class="kanban-column-head" style="border-color:${col.color||'var(--blue)'}">
+          <span>${esc(col.name)}</span><span class="kanban-column-count">${tasks.length}</span>
+        </div>
+        <div class="kanban-column-body">${cardsHTML || '<p class="kanban-empty">Sem tasks</p>'}</div>
+        <button class="btn kanban-add-btn" onclick="openTaskFormModal(null,'${escAttr(col.id)}')">＋ Nova task</button>
+      </div>`;
+  }).join('');
+}
+
+let _draggedTaskId = null;
+let _justDroppedTaskId = null;
+window.handleCardDragStart = function(e, taskId) {
+  _draggedTaskId = taskId;
+  e.dataTransfer.setData('text/plain', taskId);
+  e.dataTransfer.effectAllowed = 'move';
+  e.currentTarget.classList.add('dragging');
+};
+window.handleCardDragEnd = function(e) {
+  e.currentTarget.classList.remove('dragging');
+  document.querySelectorAll('.kanban-column.drag-over').forEach(c => c.classList.remove('drag-over'));
+};
+window.handleColumnDragOver = function(e) { e.preventDefault(); };
+window.handleColumnDragEnter = function(e) { e.currentTarget.classList.add('drag-over'); };
+window.handleColumnDragLeave = function(e) {
+  if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.classList.remove('drag-over');
+};
+window.handleColumnDrop = function(e, columnId) {
+  e.preventDefault();
+  e.currentTarget.classList.remove('drag-over');
+  const taskId = e.dataTransfer.getData('text/plain') || _draggedTaskId;
+  if (!taskId) return;
+  const tasksInCol = allIssues.filter(t => t.columnId === columnId);
+  const order = tasksInCol.length ? Math.max(...tasksInCol.map(t=>t.order||0)) + 1 : 0;
+  moveTask(taskId, columnId, order);
+  _draggedTaskId = null;
+  _justDroppedTaskId = taskId;
+  setTimeout(() => { _justDroppedTaskId = null; }, 500);
+};
+
+/* ─── MODAL: TASK (criar/editar) ─────────────────────────────────────────── */
+let _editingTaskId = null;
+let _selectedTaskTagIds = new Set();
+function populateTaskSelects(cols) {
+  document.getElementById('taskColumn').innerHTML = cols.map(c => `<option value="${escAttr(c.id)}">${esc(c.name)}</option>`).join('');
+  document.getElementById('taskMilestone').innerHTML = '<option value="">(nenhuma)</option>' +
+    internalMilestones.map(m => `<option value="${escAttr(m.id)}">${esc(m.name)}</option>`).join('');
+  document.getElementById('taskPriority').innerHTML = PRIORITY_LEVELS.map(p => `<option value="${p}">${p}</option>`).join('');
+  document.getElementById('taskImpact').innerHTML = IMPACT_LEVELS.map(i => `<option value="${i}">${i}</option>`).join('');
+  document.getElementById('taskPoints').innerHTML = FIBONACCI_WEIGHTS.map(w => `<option value="${w}">${w}</option>`).join('');
+  const members = getActiveProject()?.members || [];
+  document.getElementById('taskAssignee').innerHTML = '<option value="">(ninguém)</option>' +
+    members.map(m => `<option value="${escAttr(m.email)}">${esc(m.displayName||m.email)}</option>`).join('');
+}
+function renderTaskTagPicker() {
+  const picker = document.getElementById('taskTagPicker');
+  if (!picker) return;
+  const tags = getActiveProject()?.tags || [];
+  picker.innerHTML = tags.length ? tags.map(t => `
+    <label class="tag-pick-chip ${_selectedTaskTagIds.has(t.id)?'checked':''}" style="--chip-color:${esc(t.color||'var(--blue)')}">
+      <input type="checkbox" value="${escAttr(t.id)}" ${_selectedTaskTagIds.has(t.id)?'checked':''} onchange="toggleTaskTag('${escAttr(t.id)}',this)">
+      ${esc(t.name)}
+    </label>`).join('') : '<p class="picker-empty">Nenhuma tag cadastrada — veja "🏷 Tags" em Configurações.</p>';
+}
+window.toggleTaskTag = function(tagId, checkbox) {
+  if (checkbox.checked) _selectedTaskTagIds.add(tagId); else _selectedTaskTagIds.delete(tagId);
+  checkbox.closest('.tag-pick-chip')?.classList.toggle('checked', checkbox.checked);
+};
+window.openTaskFormModal = function(taskId, defaultColumnId) {
+  _editingTaskId = taskId || null;
+  const cols = getProjectColumns();
+  populateTaskSelects(cols);
+
+  if (taskId) {
+    const t = allIssues.find(x => x.id === taskId); if (!t) return;
+    document.getElementById('taskFormTitle').textContent = 'Editar Task';
+    document.getElementById('taskTitle').value = t.title || '';
+    document.getElementById('taskDescription').value = t.description || '';
+    document.getElementById('taskStart').value = t.start || '';
+    document.getElementById('taskEnd').value = t.end || '';
+    document.getElementById('taskPoints').value = t.points || FIBONACCI_WEIGHTS[0];
+    document.getElementById('taskPriority').value = t.priority || 'Média';
+    document.getElementById('taskImpact').value = t.impact || 'Médio';
+    document.getElementById('taskAssignee').value = t.assigneeEmail || '';
+    document.getElementById('taskColumn').value = t.columnId || cols[0]?.id || '';
+    document.getElementById('taskMilestone').value = t.internalMilestoneId || '';
+    _selectedTaskTagIds = new Set(Array.isArray(t.labels) ? t.labels : []);
+    document.getElementById('btnDeleteTask').style.display = '';
+  } else {
+    document.getElementById('taskFormTitle').textContent = 'Nova Task';
+    document.getElementById('taskTitle').value = '';
+    document.getElementById('taskDescription').value = '';
+    document.getElementById('taskStart').value = '';
+    document.getElementById('taskEnd').value = '';
+    document.getElementById('taskPoints').value = FIBONACCI_WEIGHTS[0];
+    document.getElementById('taskPriority').value = 'Média';
+    document.getElementById('taskImpact').value = 'Médio';
+    document.getElementById('taskAssignee').value = '';
+    document.getElementById('taskColumn').value = defaultColumnId || cols[0]?.id || '';
+    document.getElementById('taskMilestone').value = '';
+    _selectedTaskTagIds = new Set();
+    document.getElementById('btnDeleteTask').style.display = 'none';
+  }
+  renderTaskTagPicker();
+  document.getElementById('taskFormModal').style.display = '';
+  document.getElementById('taskFormModalBackdrop').style.display = '';
+};
+window.closeTaskFormModal = function() {
+  document.getElementById('taskFormModal').style.display = 'none';
+  document.getElementById('taskFormModalBackdrop').style.display = 'none';
+  _editingTaskId = null;
+};
+window.saveTask = async function() {
+  const title = document.getElementById('taskTitle').value.trim();
+  if (!title) { alert('Informe o título da task.'); return; }
+  const columnId = document.getElementById('taskColumn').value;
+  const data = {
+    title,
+    description: document.getElementById('taskDescription').value.trim(),
+    start: document.getElementById('taskStart').value || null,
+    end: document.getElementById('taskEnd').value || null,
+    points: Number(document.getElementById('taskPoints').value) || FIBONACCI_WEIGHTS[0],
+    priority: document.getElementById('taskPriority').value,
+    impact: document.getElementById('taskImpact').value,
+    assigneeEmail: document.getElementById('taskAssignee').value || null,
+    labels: [..._selectedTaskTagIds],
+    columnId,
+    internalMilestoneId: document.getElementById('taskMilestone').value || null,
+  };
+  const col = getProjectColumns().find(c => c.id === columnId);
+  if (_editingTaskId) {
+    const patch = { ...data };
+    if (col?.isDoneColumn) { patch.status = 'Concluída'; patch.pct = 100; patch.completedAt = firebase.firestore.FieldValue.serverTimestamp(); patch.state = 'closed'; }
+    else {
+      const existing = allIssues.find(t => t.id === _editingTaskId);
+      if (existing?.status === 'Concluída') { patch.status = 'Andamento'; patch.pct = 90; }
+      patch.completedAt = null; patch.state = 'opened';
+    }
+    await updateTask(_editingTaskId, patch);
+  } else {
+    await createTask({ ...data, status: col?.isDoneColumn ? 'Concluída' : 'Andamento', pct: col?.isDoneColumn ? 100 : 0 });
+  }
+  closeTaskFormModal();
+};
+window.deleteTaskFromForm = async function() {
+  if (!_editingTaskId) return;
+  if (!confirm('Remover esta task definitivamente?')) return;
+  await deleteTask(_editingTaskId);
+  closeTaskFormModal();
+};
+
+/* ─── BURN-UP ─────────────────────────────────────────────────────────────── */
+let burnupChartInstance = null;
+
+function tsToDate(ts) {
+  if (!ts) return null;
+  if (ts.toDate) return ts.toDate();
+  if (typeof ts === 'string') return new Date(ts);
+  return null;
+}
+
+function computeBurnupSeries(tasks, from, to) {
+  const t0 = parseD(from), t1 = parseD(to);
+  const span = Math.max(1, Math.round((t1-t0)/86400000));
+  let dayStep = 1;
+  if (span>365) dayStep=30; else if (span>120) dayStep=14; else if (span>45) dayStep=7; else if (span>20) dayStep=2;
+  const points = [];
+  for (let i=0; i<=span; i+=dayStep) {
+    const d = new Date(t0); d.setDate(t0.getDate()+i);
+    const dEnd = new Date(d); dEnd.setHours(23,59,59,999);
+    let scope = 0, done = 0;
+    tasks.forEach(t => {
+      const created = tsToDate(t.createdAt);
+      const completed = tsToDate(t.completedAt);
+      const pts = Number(t.points)||0;
+      if (created && created <= dEnd) scope += pts;
+      if (completed && completed <= dEnd) done += pts;
+    });
+    points.push({ date: d, scope, done });
+  }
+  return points;
+}
+
+/* Navegação por arraste: arrastar o mouse sobre o canvas desloca a janela
+   de datas visível em dias (sem depender de plugin externo de pan/zoom —
+   o Chart.js sozinho já cobre o que precisamos). */
+let _burnupPanState = null;
+function setupBurnupPan() {
+  const canvas = document.getElementById('burnupCanvas');
+  if (!canvas || canvas.dataset.panBound) return;
+  canvas.dataset.panBound = '1';
+  canvas.style.cursor = 'grab';
+  canvas.addEventListener('mousedown', e => {
+    const fromEl = document.getElementById('burnupFrom'), toEl = document.getElementById('burnupTo');
+    const from = parseD(fromEl.value), to = parseD(toEl.value);
+    const spanDays = Math.max(1, Math.round((to - from) / 86400000));
+    _burnupPanState = { startX: e.clientX, from, to, spanDays, width: canvas.getBoundingClientRect().width || 1 };
+    canvas.style.cursor = 'grabbing';
+  });
+  window.addEventListener('mousemove', e => {
+    if (!_burnupPanState) return;
+    const dx = e.clientX - _burnupPanState.startX;
+    const pxPerDay = _burnupPanState.width / _burnupPanState.spanDays;
+    const shiftDays = -Math.round(dx / pxPerDay);
+    const newFrom = new Date(_burnupPanState.from); newFrom.setDate(newFrom.getDate()+shiftDays);
+    const newTo = new Date(_burnupPanState.to); newTo.setDate(newTo.getDate()+shiftDays);
+    document.getElementById('burnupFrom').value = fmt(newFrom);
+    document.getElementById('burnupTo').value = fmt(newTo);
+    renderBurnup();
+  });
+  window.addEventListener('mouseup', () => {
+    if (_burnupPanState) canvas.style.cursor = 'grab';
+    _burnupPanState = null;
+  });
+}
+
+function renderBurnup() {
+  const canvas = document.getElementById('burnupCanvas');
+  if (!canvas || typeof Chart === 'undefined') return;
+  setupBurnupPan();
+  const fromEl = document.getElementById('burnupFrom'), toEl = document.getElementById('burnupTo');
+  if (fromEl && !fromEl.value) {
+    const dates = allIssues.map(t => tsToDate(t.createdAt)).filter(Boolean);
+    const minD = dates.length ? new Date(Math.min(...dates)) : new Date();
+    fromEl.value = fmt(minD);
+  }
+  if (toEl && !toEl.value) toEl.value = fmt(TODAY);
+  const from = fromEl?.value || fmt(TODAY);
+  const to   = toEl?.value   || fmt(TODAY);
+  const series = computeBurnupSeries(allIssues, from, to);
+  const labels = series.map(p => p.date.toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit'}));
+  const scopeData = series.map(p => p.scope);
+  const doneData  = series.map(p => p.done);
+  const cs = getComputedStyle(document.documentElement);
+  const blue = cs.getPropertyValue('--blue').trim() || '#2e6fcc';
+  const green = cs.getPropertyValue('--green').trim() || '#3a7d1e';
+
+  if (burnupChartInstance) burnupChartInstance.destroy();
+  burnupChartInstance = new Chart(canvas.getContext('2d'), {
+    type: 'line',
+    data: {
+      labels,
+      datasets: [
+        { label: 'Escopo (pts)', data: scopeData, borderColor: blue, backgroundColor: blue, tension: 0.15, pointRadius: 0 },
+        { label: 'Concluído (pts)', data: doneData, borderColor: green, backgroundColor: green, tension: 0.15, pointRadius: 0 },
+      ],
+    },
+    options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } } },
+  });
+  const countEl = document.getElementById('burnupCount');
+  if (countEl) {
+    const totalScope = series.length ? series[series.length-1].scope : 0;
+    const totalDone  = series.length ? series[series.length-1].done : 0;
+    countEl.textContent = `${totalDone}/${totalScope} pts concluídos`;
+  }
+}
+window.resetBurnupFilters = function() {
+  document.getElementById('burnupFrom').value = '';
+  document.getElementById('burnupTo').value = '';
+  renderBurnup();
+};
+/* Intervalos rápidos — 1/3/6/12 meses pra trás a partir de hoje. */
+window.setBurnupRange = function(months) {
+  const to = new Date(TODAY);
+  const from = new Date(TODAY); from.setMonth(from.getMonth() - months);
+  document.getElementById('burnupFrom').value = fmt(from);
+  document.getElementById('burnupTo').value   = fmt(to);
+  renderBurnup();
+};
+
+/* ─── MIGRAÇÃO (uma vez): issues antigas do GitLab → tasks do Kanban ─────── */
+function renderMigrationButton() {
+  const wrap = document.getElementById('migrationButtonWrap');
+  if (!wrap) return;
+  if (userProfile?.role !== 'admin') { wrap.innerHTML = ''; return; }
+  const proj = getActiveProject();
+  if (proj?.migratedAt) {
+    wrap.innerHTML = `<p class="modal-cfg-hint">Migração já executada em ${new Date(proj.migratedAt).toLocaleString('pt-BR')}.</p>`;
+    return;
+  }
+  wrap.innerHTML = `<button class="btn" onclick="runMigration()">⇪ Importar dados antigos do GitLab (uma vez)</button>`;
+}
+window.runMigration = async function() {
+  if (!db) { alert('Firestore não configurado.'); return; }
+  if (!confirm('Importar as issues/progresso já salvos neste projeto como tasks novas do Kanban? Os dados antigos não serão apagados.')) return;
+  try {
+    const doc = await db.collection('gantt').doc(projectDocId()).get();
+    const data = doc.exists ? (doc.data()||{}) : {};
+    const oldIssues = Array.isArray(data.issues) ? data.issues : [];
+    const oldProgress = data.progress || {};
+    const cols = getProjectColumns();
+    const doneCol = cols.find(c => c.isDoneColumn) || cols[cols.length-1];
+    const todoCol = cols[0];
+    let imported = 0;
+    for (const issue of oldIssues) {
+      const ov = oldProgress[issue.iid] || {};
+      const pct = ov.pct ?? issue.apiProgress ?? 0;
+      const status = ov.status ?? issue.apiStatus ?? 'Andamento';
+      const isDone = status === 'Concluída' || pct === 100;
+      const taskId = await createTask({
+        title: issue.title, description: '',
+        start: issue.start, end: issue.end,
+        points: 1, status, pct,
+        columnId: (isDone ? doneCol : todoCol)?.id,
+        internalMilestoneId: ov.internalMilestoneId || null,
+      });
+      // createdAt fidelidade: usa issue.start como melhor proxy disponível
+      if (taskId && issue.start) {
+        await tasksCollection().doc(taskId).update({ createdAt: firebase.firestore.Timestamp.fromDate(parseD(issue.start)) });
+      }
+      imported++;
+    }
+    const idx = projects.findIndex(p => p.id === activeProjectId);
+    if (idx !== -1) { projects[idx] = { ...projects[idx], migratedAt: new Date().toISOString() }; saveProjectsLocal(); }
+    alert(`Migração concluída: ${imported} task(s) importada(s).`);
+    renderMigrationButton();
+  } catch(e) {
+    console.error('Erro na migração:', e);
+    alert('Erro na migração — veja o console.');
+  }
+};
+
+/* ─── IMPORT DO BACKLOG (planilha burnup_thermal_data_analysis.xlsx → Kanban, uma vez) ─── */
+const BACKLOG_IMPORT_DATA = [{"id":"TDA-001","cat":"Fundação","item":"Readaptação do EMAT (energia → térmica); LEC/Databricks e SharePoint desativados via TDA_LOCAL_MODE=1","status":"Concluído","inc":"2026-10-06","conc":"2026-10-06","obs":"","fase":"Fase 1"},{"id":"TDA-002","cat":"Autenticação e banco","item":"Autenticação própria: registro e-mail+senha, aprovação pelo admin, cookie assinado, AdminApprovals.tsx","status":"Concluído","inc":"2026-10-14","conc":"2026-10-14","obs":"","fase":"Fase 1"},{"id":"TDA-003","cat":"Autenticação e banco","item":"Banco da aplicação migrado para Databricks (eng_lab.emat_thermal) com fallback SQLite","status":"Concluído","inc":"2026-10-14","conc":"2026-10-14","obs":"","fase":"Fase 1"},{"id":"TDA-004","cat":"Autenticação e banco","item":"Isolamento de schema documentado (nunca escrever em emat_data_analysis)","status":"Concluído","inc":"2026-10-14","conc":"2026-10-14","obs":"","fase":"Fase 1"},{"id":"TDA-005","cat":"Autenticação e banco","item":"Tabelas renomeadas com prefixo tb_ e schema emat_thermal criado no Databricks","status":"Concluído","inc":"2026-10-14","conc":"2026-10-14","obs":"","fase":"Fase 1"},{"id":"TDA-006","cat":"Autenticação e banco","item":"AUTH_SECRET_KEY fixado localmente","status":"Concluído","inc":"2026-10-14","conc":"2026-10-14","obs":"","fase":"Fase 1"},{"id":"TDA-007","cat":"Upload, canais e performance","item":"Lazy loading de canais revertido + UX compensatória (canais com dado em negrito)","status":"Concluído","inc":"2026-10-14","conc":"2026-10-14","obs":"","fase":"Fase 1"},{"id":"TDA-008","cat":"Upload, canais e performance","item":"Upload manual via Channel Standardizer e SharePoint antes de criar a aquisição","status":"Concluído","inc":"2026-10-14","conc":"2026-10-14","obs":"","fase":"Fase 1"},{"id":"TDA-009","cat":"Upload, canais e performance","item":"Carregamento sob demanda de canais (CSV/MDF_GENERIC) para acelerar Generate Chart","status":"Concluído","inc":"2026-10-14","conc":"2026-10-14","obs":"","fase":"Fase 1"},{"id":"TDA-010","cat":"Upload, canais e performance","item":"Correção do caminho CSV sob demanda com pyarrow (16s → ~1-2s) + bug do any()","status":"Concluído","inc":"2026-10-14","conc":"2026-10-14","obs":"","fase":"Fase 1"},{"id":"TDA-011","cat":"Cache e disponibilidade","item":"Cache de dados processados entre sessões via SharePoint (Processed/)","status":"Concluído","inc":"2026-10-15","conc":"2026-10-15","obs":"","fase":"Fase 1"},{"id":"TDA-012","cat":"Cache e disponibilidade","item":"Keep-warm interno de SharePoint (MSAL + resolve_root) contra cold-start de ~4,5min","status":"Concluído","inc":"2026-10-15","conc":"2026-10-15","obs":"","fase":"Fase 1"},{"id":"TDA-013","cat":"Editor de relatórios","item":"Primeira versão: salvar layout do gráfico por aquisição com snapshot de dados","status":"Concluído","inc":"2026-10-16","conc":"2026-10-16","obs":"","fase":"Fase 1"},{"id":"TDA-014","cat":"Harmonização de canais","item":"Harmonização automática via catálogo Stellantis 5X (426 entradas) + export CSV harmonizado","status":"Concluído","inc":"2026-10-21","conc":"2026-10-21","obs":"","fase":"Fase 1"},{"id":"TDA-015","cat":"Harmonização de canais","item":"Suplemento t-das (L0) para plataformas xF e xP (~60 mappings)","status":"Concluído","inc":"2026-10-21","conc":"2026-11-04","obs":"Corrigido em 01/12: CLAUDE.md narrava a decisão em 21/10, mas _TDAS_SUPPLEMENT só aparece em channels.py a partir do commit b561c0d (04/11) -- verificado via 'git log -S' no arquivo real.","fase":"Fase 1"},{"id":"TDA-016","cat":"Confiabilidade / app","item":"deploy.sh corrigido para usar .venv","status":"Concluído","inc":"2026-10-21","conc":"2026-10-21","obs":"","fase":"Fase 1"},{"id":"TDA-017","cat":"Confiabilidade / app","item":"keepalive_thermal_das.py passa a reiniciar o app (start()/deploy())","status":"Concluído","inc":"2026-10-21","conc":"2026-11-04","obs":"Corrigido em 01/12: o arquivo notebooks/keepalive_thermal_das.py nem existia no repo em 21/10 -- foi criado no commit b561c0d (04/11), ajustado em e53e8bc (05/11). CLAUDE.md narrava a data errada.","fase":"Fase 1"},{"id":"TDA-018","cat":"Confiabilidade / app","item":"Backlog P3: comparação de string do estado do compute corrigida","status":"Concluído","inc":"2026-10-21","conc":"2026-10-21","obs":"Item P3 do RELIABILITY.md","fase":"Fase 1"},{"id":"TDA-019","cat":"Confiabilidade / app","item":"Diagnóstico/correção do PPTX de 30MB que travava o deploy.sh; PDF/PPTX removidos do versionamento","status":"Concluído","inc":"2026-12-01","conc":"2026-12-01","obs":"2 commits locais ainda não enviados ao GitHub","fase":"Fase 2"},{"id":"TDA-020","cat":"Cadastro de Chassi (em andamento)","item":"Cadastro raiz de Chassi (Projeto>Modelo>Versão>Chassi): ChassisRegistry.tsx, tb_chassis, tb_chassis_protocols","status":"Em andamento","inc":"2026-11-09","conc":null,"obs":"Código escrito, não testado/commitado; bloqueado pelo token Databricks","fase":"Fase 2"},{"id":"TDA-021","cat":"Cadastro de Chassi (em andamento)","item":"tb_protocol_terms — vocabulário/autocomplete de protocolos de teste","status":"Em andamento","inc":"2026-11-09","conc":null,"obs":"Código escrito, não testado/commitado; bloqueado pelo token Databricks","fase":"Fase 2"},{"id":"TDA-022","cat":"Cadastro de Chassi (em andamento)","item":"tb_channel_item_images — imagens em itens de lista de canal","status":"Em andamento","inc":"2026-11-09","conc":null,"obs":"Código escrito, não testado/commitado; bloqueado pelo token Databricks","fase":"Fase 2"},{"id":"TDA-023","cat":"Cadastro de Chassi (em andamento)","item":"Vínculo aquisição ↔ chassi e aquisição ↔ protocolo (app_db.py)","status":"Em andamento","inc":"2026-11-09","conc":null,"obs":"Código escrito, não testado/commitado; bloqueado pelo token Databricks","fase":"Fase 2"},{"id":"TDA-024","cat":"Cadastro de Chassi (em andamento)","item":"Ajustes em channel_catalog.py e thermal_calculation.py","status":"Em andamento","inc":"2026-11-09","conc":null,"obs":"Código escrito, não testado/commitado; bloqueado pelo token Databricks","fase":"Fase 2"},{"id":"TDA-025","cat":"Cadastro de Chassi (em andamento)","item":"Frontend: ChannelListEditor, ChannelStandardizer, AcqReview, Sidebar, App.tsx, i18n","status":"Em andamento","inc":"2026-11-09","conc":null,"obs":"Código escrito, não testado/commitado; bloqueado pelo token Databricks","fase":"Fase 2"},{"id":"TDA-026","cat":"Descobertas do deploy (01/12)","item":"Resolver DATABRICKS_TOKEN inválido (.env e secret db-token)","status":"Pendente","inc":"2026-12-01","conc":null,"obs":"Bloqueia teste local e possivelmente o startup em produção","fase":"Fase 2"},{"id":"TDA-027","cat":"Descobertas do deploy (01/12)","item":"Cancelar run travada do thermal-das-keepalive e limpar fila (152 execuções)","status":"Pendente","inc":"2026-12-01","conc":null,"obs":"Ainda não executado","fase":"Fase 2"},{"id":"TDA-028","cat":"Descobertas do deploy (01/12)","item":"Reinvestigar falha de deploy (timeout ao baixar código do GitHub Enterprise)","status":"Pendente","inc":"2026-12-01","conc":null,"obs":"Depende de destravar a fila","fase":"Fase 2"},{"id":"TDA-029","cat":"Descobertas do deploy (01/12)","item":"Enviar commits 0efcc72 e 6d97a1e ao GitHub e remover PPTX do remoto (DELETE via Contents API)","status":"Pendente","inc":"2026-12-01","conc":null,"obs":"","fase":"Fase 2"},{"id":"TDA-030","cat":"Backlog de confiabilidade","item":"P1 (Alto): criar secret thermal-das/auth-secret-key e descomentar valueFrom no app.yaml","status":"Pendente","inc":"2026-10-21","conc":null,"obs":"Secret local (.env) fixado desde 14/10 (não gera chave nova a cada restart local). Em produção ainda falta: criar o secret 'thermal-das/auth-secret-key' no Databricks e descomentar o valueFrom no app.yaml -- cada deploy no app.yaml ainda gera chave aleatória.","fase":"Fase 2"},{"id":"TDA-031","cat":"Backlog de confiabilidade","item":"P2 (Médio): timeout em dbsql.connect() no app_db.py","status":"Pendente","inc":"2026-10-21","conc":null,"obs":"","fase":"Fase 2"},{"id":"TDA-032","cat":"Backlog de confiabilidade","item":"P4 (Médio): deploy.sh importar notebooks para o Workspace automaticamente","status":"Concluído","inc":"2026-10-21","conc":"2026-11-06","obs":"Verificado em 01/12: deploy.sh já importa notebooks/keepalive_thermal_das.py pro Workspace automaticamente via SDK (w.workspace.import_), implementado no commit 4c457c0 (06/11). CLAUDE.md ainda descreve como pendente/manual -- desatualizado nesse ponto.","fase":"Fase 2"},{"id":"TDA-033","cat":"Backlog de confiabilidade","item":"P5 (Baixo): deploy.sh sobe só arquivos commitados (git ls-files)","status":"Pendente","inc":"2026-10-21","conc":null,"obs":"","fase":"Fase 2"},{"id":"TDA-034","cat":"Limpeza de herança EMAT","item":"Remover módulos de energia (wltc_*, nedc_*, bag_*, bsg_*, gofast_*, lec_*, snowflake_conn.py etc.)","status":"Pendente","inc":"2026-10-06","conc":null,"obs":"","fase":"Fase 2"},{"id":"TDA-035","cat":"Adaptação ao domínio térmico","item":"analyzer.py — remover etapas bag/LEC e adicionar pipeline térmico","status":"Pendente","inc":"2026-10-06","conc":null,"obs":"","fase":"Fase 2"},{"id":"TDA-036","cat":"Adaptação ao domínio térmico","item":"general_calculation.py — métricas térmicas","status":"Pendente","inc":"2026-10-06","conc":null,"obs":"","fase":"Fase 2"},{"id":"TDA-037","cat":"Adaptação ao domínio térmico","item":"init_calculation.py — cálculos iniciais térmicos","status":"Pendente","inc":"2026-10-06","conc":null,"obs":"","fase":"Fase 2"},{"id":"TDA-038","cat":"Adaptação ao domínio térmico","item":"project_db.py — parser de filename de testes térmicos","status":"Pendente","inc":"2026-10-06","conc":null,"obs":"","fase":"Fase 2"},{"id":"TDA-039","cat":"Adaptação ao domínio térmico","item":"unidades_si.py — unidades térmicas","status":"Pendente","inc":"2026-10-06","conc":null,"obs":"","fase":"Fase 2"},{"id":"TDA-040","cat":"Adaptação ao domínio térmico","item":"EDA_ADA/ada.py (copilot A.D.A.) + banco/ETL para KPIs térmicos","status":"Pendente","inc":"2026-10-06","conc":null,"obs":"","fase":"Fase 2"}];
+
+function renderBacklogImportButton() {
+  const wrap = document.getElementById('backlogImportButtonWrap');
+  if (!wrap) return;
+  if (userProfile?.role !== 'admin') { wrap.innerHTML = ''; return; }
+  const proj = getActiveProject();
+  if (proj?.backlogImportedAt) {
+    wrap.innerHTML = `<p class="modal-cfg-hint">Backlog TDA importado em ${new Date(proj.backlogImportedAt).toLocaleString('pt-BR')}.</p>`;
+    return;
+  }
+  wrap.innerHTML = `<button class="btn" onclick="runBacklogImport()">⇪ Importar backlog TDA (planilha burn-up, uma vez)</button>`;
+}
+window.runBacklogImport = async function() {
+  if (!db) { alert('Firestore não configurado.'); return; }
+  const idxProjCheck = projects.findIndex(p => p.id === activeProjectId);
+  if (idxProjCheck === -1) { alert('Nenhum projeto ativo.'); return; }
+  if (!confirm(`Importar as ${BACKLOG_IMPORT_DATA.length} tasks do backlog TDA pro projeto ativo ("${getActiveProject()?.name}")? Confirme que esse é o projeto certo antes de continuar.`)) return;
+  try {
+    // 1) Garante 1 Fase por valor distinto de "fase" nos dados
+    const faseNames = [...new Set(BACKLOG_IMPORT_DATA.map(r => r.fase))];
+    faseNames.forEach(name => {
+      if (!phases.find(p => p.name === name)) {
+        phases.push({ id: 'phase_'+Date.now()+'_'+Math.random().toString(36).slice(2,7), name, color: MS_COLOR_POOL[phases.length % MS_COLOR_POOL.length], order: phases.length });
+      }
+    });
+    // 2) Garante 1 Milestone "importado" por Fase, e 1 Sprint vinculado a ele
+    //    (sem isso as tasks importadas não apareceriam na visão Macro)
+    const sprintIdByFase = {};
+    faseNames.forEach(name => {
+      const phase = phases.find(p => p.name === name);
+      let period = periods.find(p => p.phaseId === phase.id && p.name === `${name} — Importado`);
+      if (!period) {
+        period = { id: 'period_'+Date.now()+'_'+Math.random().toString(36).slice(2,7), name: `${name} — Importado`, color: phase.color, start: null, end: null, phaseId: phase.id };
+        periods.push(period);
+      }
+      let sprint = internalMilestones.find(m => m.periodId === period.id && m.name === `${name} — Importado`);
+      if (!sprint) {
+        const rowsInFase = BACKLOG_IMPORT_DATA.filter(r => r.fase === name);
+        const dates = rowsInFase.map(r => r.inc).filter(Boolean).sort();
+        sprint = {
+          id: `ms_${Date.now()}_${Math.random().toString(36).slice(2,7)}`,
+          name: `${name} — Importado`, color: phase.color, periodId: period.id,
+          start: dates[0] || fmt(TODAY), end: dates[dates.length-1] || fmt(TODAY),
+          status: 'Andamento', history: '', issueIids: [],
+        };
+        internalMilestones.push(sprint);
+      }
+      sprintIdByFase[name] = sprint.id;
+    });
+    saveMilestonesLocal();
+
+    // 3) Garante 1 tag por categoria distinta
+    const catNames = [...new Set(BACKLOG_IMPORT_DATA.map(r => r.cat))];
+    const proj = getActiveProject();
+    const tags = [...(proj.tags || [])];
+    catNames.forEach(name => {
+      if (!tags.find(t => t.name === name)) {
+        tags.push({ id: 'tag_'+Date.now()+'_'+Math.random().toString(36).slice(2,7), name, color: TAG_COLOR_POOL[tags.length % TAG_COLOR_POOL.length] });
+      }
+    });
+    const idxProj = projects.findIndex(p => p.id === activeProjectId);
+    projects[idxProj] = { ...projects[idxProj], tags };
+    saveProjectsLocal();
+
+    // 4) Cria as tasks
+    const cols = getProjectColumns();
+    const doneCol  = cols.find(c => c.isDoneColumn) || cols[cols.length-1];
+    const others   = cols.filter(c => c !== doneCol);
+    const todoCol  = others[0] || doneCol;
+    const doingCol = others[1] || todoCol;
+    const STATUS_TO_COLUMN = { 'Concluído': doneCol, 'Em andamento': doingCol, 'Pendente': todoCol };
+
+    let imported = 0;
+    for (const row of BACKLOG_IMPORT_DATA) {
+      const col = STATUS_TO_COLUMN[row.status] || todoCol;
+      const tagId = tags.find(t => t.name === row.cat)?.id;
+      const taskId = await createTask({
+        title: `${row.id} — ${row.item}`,
+        description: row.obs || '',
+        start: row.inc, end: row.conc,
+        points: 1, priority: 'Média', impact: 'Médio',
+        columnId: col.id,
+        internalMilestoneId: sprintIdByFase[row.fase],
+        labels: tagId ? [tagId] : [],
+      });
+      if (!taskId) continue;
+      // Corrige createdAt/completedAt pras datas reais da planilha — sem
+      // isso todas as 40 tasks apareceriam criadas/concluídas "hoje" no
+      // burn-up, perdendo o histórico real.
+      const patch = {};
+      if (row.inc) patch.createdAt = firebase.firestore.Timestamp.fromDate(parseD(row.inc));
+      if (row.status === 'Concluído' && row.conc) patch.completedAt = firebase.firestore.Timestamp.fromDate(parseD(row.conc));
+      if (Object.keys(patch).length) await tasksCollection().doc(taskId).update(patch);
+      imported++;
+    }
+
+    projects[idxProj] = { ...projects[idxProj], backlogImportedAt: new Date().toISOString() };
+    saveProjectsLocal();
+    alert(`Import concluído: ${imported} task(s), ${faseNames.length} fase(s), ${catNames.length} tag(s).`);
+    renderBacklogImportButton();
+  } catch(e) {
+    console.error('Erro no import do backlog:', e);
+    alert('Erro no import — veja o console.');
+  }
+};
 
 /* ─── INIT ──────────────────────────────────────────────────────────────── */
 
-async function loadExternalConfigFile() {
+async function loadGlobalFirebaseConfig() {
   const apiCfg = window.__API_CONFIG__ || {};
   let fileCfg = null;
   try {
     const resp = await fetch(`config.json?t=${Date.now()}`);
     if (resp.ok) fileCfg = await resp.json();
   } catch(e) {}
-  return { ...(fileCfg || {}), ...apiCfg };
-}
-
-async function loadExternalIssues(cfg) {
-  if (!cfg.token || !cfg.url || !cfg.group) {
-    const cachedAt = await loadIssuesFromCentralCache();
-    if (cachedAt) {
-      const syncDate = cachedAt === true ? 'desconhecida' : fmtBR(String(cachedAt).slice(0,10));
-      setExternalStatus(`Usando cache salvo (${allIssues.length} issues, sinc ${syncDate})`);
-    } else {
-      setExternalStatus(allIssues.length ? 'Usando cache local' : 'Configure token, URL e grupo');
-    }
-    renderExternalView();
-    return;
-  }
-
-  setExternalStatus('Carregando GitLab...');
-  try {
-    const params = new URLSearchParams({ state: 'all', per_page: '100' });
-    if (cfg.milestone) params.append('milestone', cfg.milestone);
-    const ignoredLabels = ['Ready', 'Specification'];
-    if (ignoredLabels.length) params.append('not[labels]', ignoredLabels.join(','));
-
-    const raw = await fetchAllPages(
-      `${cfg.url}/api/v4/groups/${cfg.group}/issues?${params.toString()}`, cfg.token
-    );
-    applyLoadedIssues(raw, ignoredLabels);
-    applyIssueDefaultsFromApi();
-    await saveToCentralData({ includeIssues: true });
-    setExternalStatus(`${lastIssueLoadPartial ? 'Parcial: ' : ''}${allIssues.length} issues carregadas`);
-  } catch(e) {
-    console.error('Erro ao carregar visão externa do GitLab:', e);
-    const cachedAt = allIssues.length ? (issuesSyncedAt || true) : await loadIssuesFromCentralCache();
-    if (cachedAt) {
-      const syncDate = cachedAt === true ? 'desconhecida' : fmtBR(String(cachedAt).slice(0,10));
-      setExternalStatus(`Usando cache salvo (${allIssues.length} issues, sinc ${syncDate})`);
-    } else {
-      setExternalStatus('Falha ao carregar GitLab');
-    }
-  }
-
-  renderExternalView();
+  return (fileCfg?.firebaseConfig?.apiKey && fileCfg.firebaseConfig.apiKey !== 'SUA_API_KEY')
+    ? fileCfg.firebaseConfig
+    : (apiCfg?.firebaseConfig?.apiKey && apiCfg.firebaseConfig.apiKey !== 'SUA_API_KEY')
+      ? apiCfg.firebaseConfig : null;
 }
 
 async function inicializarModoExterno() {
-  const publicCfg = await loadExternalConfigFile();
-  const fCfg = (publicCfg?.firebaseConfig?.apiKey && publicCfg.firebaseConfig.apiKey !== 'SUA_API_KEY')
-    ? publicCfg.firebaseConfig
-    : null;
+  const fCfg = await loadGlobalFirebaseConfig();
   initFirebase(fCfg);
 
   showAuthCheckingUI();
@@ -2511,34 +3003,12 @@ async function inicializarModoExterno() {
 
     showExternalUI();
     loadProjectsLocal();
-    const hadLocalActiveProject = !!activeProjectId;
-    loadProgress();
     loadMilestonesLocal();
 
     const gotFromCloud = await loadProjectsFromCloud();
     if (!gotFromCloud && projects.length) await saveProjectsToCloud();
 
     applyUserPermissions(userProfile);
-
-    const cfgBase = { ...DEFAULT_CFG, ...publicCfg };
-    const configuredProject = findProjectByConfig(cfgBase);
-    if (!hadLocalActiveProject && configuredProject) {
-      activeProjectId = configuredProject.id;
-      saveProjectsLocalRaw();
-    }
-
-    if (userProfile.role === 'admin' && !projects.length && cfgBase.token) {
-      projects = [{
-        id: 'proj_external',
-        name: cfgBase.milestone || 'Projeto',
-        token: cfgBase.token,
-        url: cfgBase.url,
-        group: cfgBase.group,
-        milestone: cfgBase.milestone,
-        firebaseConfig: fCfg,
-      }];
-      activeProjectId = 'proj_external';
-    }
 
     if (!activeProjectId && projects.length) activeProjectId = projects[0].id;
 
@@ -2552,7 +3022,8 @@ async function inicializarModoExterno() {
 
     await loadCentralData();
     updateProjectBadge();
-    await loadExternalIssues({ ...cfgBase, ...(getActiveProject() || {}) });
+    setExternalStatus('Atualizado em tempo real');
+    subscribeTasks();
   });
 }
 
@@ -2561,8 +3032,9 @@ function setupFilterListeners() {
   ['filterSearch','filterStatus','filterFrom','filterTo'].forEach(id=>{
     const el=document.getElementById(id); if(el) el.addEventListener('input',render);
   });
-  const fState=document.getElementById('filterState');
-  if (fState) fState.addEventListener('change',render);
+  ['filterState','filterPriority','filterMine'].forEach(id=>{
+    const el=document.getElementById(id); if(el) el.addEventListener('change',render);
+  });
   ['macroFrom','macroTo','macroSearch'].forEach(id=>{
     const el=document.getElementById(id); if(el) el.addEventListener('input',renderMacro);
   });
@@ -2615,17 +3087,24 @@ async function inicializarApp() {
 
     // 4) Carrega projetos (local → nuvem) e aplica permissões
     loadProjectsLocal();
-    loadProgress();
     loadMilestonesLocal();
 
     const gotFromCloud = await loadProjectsFromCloud();
 
-    const cfgAtivo = await loadCredentials();
+    // Primeiro uso: nenhum projeto ainda — cria um Kanban padrão
+    if (!projects.length) {
+      const id = 'proj_' + Date.now();
+      projects = [{ id, name: 'Principal', firebaseConfig: globalFirebaseCfg, kanbanColumns: DEFAULT_KANBAN_COLUMNS.map(c=>({...c})) }];
+      activeProjectId = id;
+    } else if (!activeProjectId) {
+      activeProjectId = projects[0].id;
+    }
 
     const projFirebase = getActiveProject()?.firebaseConfig || globalFirebaseCfg;
     if (projFirebase !== globalFirebaseCfg) initFirebase(projFirebase);
 
-    if (!gotFromCloud && projects.length) await saveProjectsToCloud();
+    if (!gotFromCloud) await saveProjectsToCloud();
+    else saveProjectsLocalRaw();
 
     // 5) Aplica filtro de projetos por permissão do usuário
     applyUserPermissions(userProfile);
@@ -2634,13 +3113,7 @@ async function inicializarApp() {
 
     renderProjectSelector();
     updateProjectBadge();
-
-    if (cfgAtivo?.token) {
-      loadFromAPI();
-    } else {
-      const localCfg = loadCfg();
-      if (localCfg?.token) loadFromAPI();
-    }
+    subscribeTasks();
 
     switchView('macro');
     setupFilterListeners();

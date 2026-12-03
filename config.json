@@ -1,8 +1,4 @@
 {
-  "token": "glpat-JfjiRCcpVzfMx3VSLofR",
-  "url": "https://gitlab.4mti.com.br",
-  "group": "94",
-  "milestone": "Cliente) Porto Seguro - EPC",
   "firebaseConfig": {
     "apiKey": "AIzaSyCV_x5ibDv04ta6DRMAtqTZChXhtovFZWo",
     "authDomain": "ganttepc.firebaseapp.com",

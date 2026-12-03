@@ -1,0 +1,6 @@
+# Hygiene geral — nenhum segredo real deveria entrar aqui hoje (a config do
+# Firebase client é pública por design; não existe mais token externo desde
+# a remoção da integração com GitLab).
+*.local.json
+.env
+node_modules/
