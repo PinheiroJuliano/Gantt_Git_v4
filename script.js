@@ -761,7 +761,7 @@ function tasksCollection() {
    projeto. */
 function subscribeTasks() {
   if (taskUnsubscribe) { taskUnsubscribe(); taskUnsubscribe = null; }
-  if (!db) { allIssues = []; render(); if (currentView==='macro') renderMacro(); return; }
+  if (!db) { allIssues = []; render(); if (currentView==='fases' || currentView==='fase') refreshMacroArea(); return; }
   taskUnsubscribe = tasksCollection().onSnapshot(snap => {
     allIssues = snap.docs.map(d => ({ id: d.id, ...d.data() }));
     allIssues.sort((a,b) =>
@@ -770,7 +770,7 @@ function subscribeTasks() {
     );
     if (IS_EXTERNAL_MODE) { renderExternalView(); return; }
     render();
-    if (currentView === 'macro')  renderMacro();
+    if (currentView === 'fases' || currentView === 'fase') refreshMacroArea();
     if (currentView === 'kanban') renderKanban();
     if (currentView === 'burnup') renderBurnup();
   }, err => console.error('Erro ao observar tasks:', err));
@@ -884,7 +884,7 @@ async function switchProject(projectId) {
 
   updateProjectBadge();
   renderProjectSelector();
-  switchView('macro');
+  switchView('fases');
 }
 
 function updateProjectBadge() {
@@ -894,14 +894,14 @@ function updateProjectBadge() {
 }
 
 /* ─── VIEW SWITCHER ─────────────────────────────────────────────────────── */
-let currentView = 'macro';
+let currentView = 'fases';
 let drillMsId   = null;
 let editingMsId = null;
 let selectedIssueIids = new Set();
 
 window.switchView = function(view) {
   currentView = view;
-  drillMsId   = null;
+  drillMsId = null; currentFaseId = null;
   const macroWrap  = document.getElementById('macroWrap');
   const issuesWrap = document.getElementById('issuesWrap');
   const kanbanWrap = document.getElementById('kanbanWrap');
@@ -912,13 +912,12 @@ window.switchView = function(view) {
   const breadcrumb = document.getElementById('breadcrumb');
   const btnMs      = document.getElementById('btnMilestones');
   const drillEditBtn = document.getElementById('btnEditDrillMilestone');
-  const fabMacro   = document.getElementById('fabMacro');
-  const fabIssues  = document.getElementById('fabIssues');
+  const fabFases   = document.getElementById('fabFases');
+  const fabTasks   = document.getElementById('fabTasks');
   const fabKanban  = document.getElementById('fabKanban');
-  const fabBurnup  = document.getElementById('fabBurnup');
   const history    = document.getElementById('sprintHistory');
   const allWraps   = [macroWrap, issuesWrap, kanbanWrap, burnupWrap];
-  const allFabs    = [fabMacro, fabIssues, fabKanban, fabBurnup];
+  const allFabs    = [fabFases, fabTasks, fabKanban];
   allWraps.forEach(w => { if (w) w.style.display = 'none'; });
   allFabs.forEach(f => { if (f) f.classList.remove('active'); });
   if (macroTb) macroTb.style.display = 'none';
@@ -928,52 +927,60 @@ window.switchView = function(view) {
   if (drillEditBtn) drillEditBtn.style.display='none';
   if (history) history.style.display='none';
 
-  if (view === 'macro') {
+  if (view === 'fases') {
     macroWrap.style.display=''; macroTb.style.display='';
     btnMs.style.display = canAccessConfig(userProfile) ? '' : 'none';
-    fabMacro.classList.add('active');
-    renderMacro();
-  } else if (view === 'issues') {
+    fabFases.classList.add('active');
+    renderFases();
+  } else if (view === 'tasks') {
+    // Gantt + burn-up empilhados na mesma tela (Sprint 2, item 6+8) — cada
+    // seção com seu próprio toolbar/filtros.
     issuesWrap.style.display=''; issueTb.style.display='';
+    burnupWrap.style.display=''; if (burnupTb) burnupTb.style.display='';
     btnMs.style.display = canAccessConfig(userProfile) ? '' : 'none';
-    fabIssues.classList.add('active');
+    fabTasks.classList.add('active');
     render();
+    renderBurnup();
   } else if (view === 'kanban') {
     kanbanWrap.style.display='';
     fabKanban.classList.add('active');
     renderKanban();
-  } else if (view === 'burnup') {
-    burnupWrap.style.display=''; if (burnupTb) burnupTb.style.display='';
-    fabBurnup.classList.add('active');
-    renderBurnup();
   }
 };
 
 window.enterDrill = function(msId) {
   const ms = internalMilestones.find(m => m.id === msId);
   if (!ms) return;
-  currentView = 'drill'; drillMsId = msId;
+  currentView = 'drill'; drillMsId = msId; currentFaseId = null;
   document.getElementById('macroWrap').style.display='none';
+  document.getElementById('kanbanWrap').style.display='none';
+  document.getElementById('burnupWrap').style.display='none';
   document.getElementById('issuesWrap').style.display='';
   document.getElementById('macroToolbar').style.display='none';
+  document.getElementById('burnupToolbar').style.display='none';
   document.getElementById('issueToolbar').style.display='';
   document.getElementById('sprintHistory').style.display='';
   document.getElementById('breadcrumb').style.display='flex';
+  document.getElementById('breadcrumbFaseName').style.display='none';
+  document.getElementById('breadcrumbMilestoneSelect').style.display='';
   renderDrillMilestoneSelect(msId);
   const editBtn = document.getElementById('btnEditDrillMilestone');
   if (editBtn) {
     const allowed = canEditMilestones(userProfile);
     editBtn.style.display = allowed ? '' : 'none';
     editBtn.disabled = !allowed;
+    editBtn.onclick = () => editDrillMilestone();
   }
   document.getElementById('btnMilestones').style.display='none';
-  document.getElementById('fabMacro').classList.remove('active');
-  document.getElementById('fabIssues').classList.remove('active');
+  document.getElementById('fabFases').classList.remove('active');
+  document.getElementById('fabTasks').classList.remove('active');
   render();
   renderSprintHistory(ms);
 };
 
-window.exitDrill = function() { switchView('macro'); };
+/* Serve de "Voltar" tanto pro drill de Sprint quanto pro detalhe de Fase —
+   os dois voltam pra lista de Fases. */
+window.exitDrill = function() { switchView('fases'); };
 window.editDrillMilestone = function() {
   if (!drillMsId || !canEditMilestones(userProfile)) return;
   openMsFormModal(drillMsId);
@@ -1054,52 +1061,33 @@ function applyFilters() {
 }
 
 function setDefaultMacroFilters() {
-  if (!internalMilestones.length) return;
-  const dates = internalMilestones.flatMap(m => [m.start, m.end].filter(Boolean));
+  const scope = currentView === 'fase'
+    ? periods.filter(p => p.phaseId === currentFaseId)
+    : internalMilestones;
+  const dates = scope.flatMap(m => [m.start, m.end].filter(Boolean));
   if (!dates.length) return;
   document.getElementById('macroFrom').value = dates.reduce((a,b) => a < b ? a : b);
   document.getElementById('macroTo').value   = dates.reduce((a,b) => a > b ? a : b);
 }
 window.resetMacroFilters = function() {
-  document.getElementById('macroSearch').value = '';
-  const pf = document.getElementById('macroPhaseFilter'); if (pf) pf.value = '';
-  const pdf = document.getElementById('macroPeriodFilter'); if (pdf) pdf.innerHTML = '<option value="">Todo milestone</option>';
-  setDefaultMacroFilters(); renderMacro();
+  document.getElementById('macroFrom').value = '';
+  document.getElementById('macroTo').value = '';
+  setDefaultMacroFilters(); refreshMacroArea();
 };
 window.changeMacroWeek = function(days) {
   const f = document.getElementById('macroFrom');
   const t = document.getElementById('macroTo');
   let d0 = parseD(f.value), d1 = parseD(t.value);
   d0.setDate(d0.getDate()+days); d1.setDate(d1.getDate()+days);
-  f.value = fmt(d0); t.value = fmt(d1); renderMacro();
+  f.value = fmt(d0); t.value = fmt(d1); refreshMacroArea();
 };
-function periodsForPhase(phaseId) {
-  return phaseId ? periods.filter(p => p.phaseId === phaseId) : periods;
-}
-window.onMacroPhaseChange = function() {
-  const phaseId = document.getElementById('macroPhaseFilter').value;
-  const periodSel = document.getElementById('macroPeriodFilter');
-  periodSel.innerHTML = '<option value="">Todo milestone</option>' +
-    periodsForPhase(phaseId).map(p => `<option value="${escAttr(p.id)}">${esc(p.name)}</option>`).join('');
-  renderMacro();
-};
-function applyMacroFilters() {
-  const search = document.getElementById('macroSearch').value.toLowerCase();
-  const phaseId  = document.getElementById('macroPhaseFilter')?.value || '';
-  const periodId = document.getElementById('macroPeriodFilter')?.value || '';
-  return [...internalMilestones]
-    .filter(m => !search || m.name.toLowerCase().includes(search))
-    .filter(m => {
-      if (!phaseId && !periodId) return true;
-      const period = periods.find(p => p.id === m.periodId);
-      if (periodId) return m.periodId === periodId;
-      return period?.phaseId === phaseId;
-    })
-    .sort((a,b) =>
-      (b.start||'').localeCompare(a.start||'') ||
-      (b.end||'').localeCompare(a.end||'') ||
-      (a.name||'').localeCompare(b.name||'')
-    );
+/* Despacha pra view certa dentro da área "Fases" (reaproveitada pros dois
+   níveis — lista de Fases e detalhe de uma Fase — pra não repetir a mesma
+   checagem de currentView nas dezenas de lugares que salvam algo e
+   precisam re-renderizar). */
+function refreshMacroArea() {
+  if (currentView === 'fases') renderFases();
+  else if (currentView === 'fase') renderFaseDetail();
 }
 window.changeWeek = function(days) {
   const fFrom = document.getElementById('filterFrom');
@@ -1143,11 +1131,11 @@ function updateProgUI_Minimal(row, pct, status) {
 
 /* ─── RENDER (ISSUES) ────────────────────────────────────────────────────── */
 function render() {
-  if (currentView === 'macro') { renderMacro(); return; }
+  if (currentView === 'fases' || currentView === 'fase') { refreshMacroArea(); return; }
   const issues  = applyFilters();
   const countEl = document.getElementById('filterCount');
   if (countEl) countEl.textContent = issues.length < allIssues.length
-    ? `${issues.length} / ${allIssues.length}` : `${issues.length} issues`;
+    ? `${issues.length} / ${allIssues.length}` : `${issues.length} tasks`;
 
   const msBadge = document.getElementById('msBadge');
   if (currentView === 'drill' && drillMsId) {
@@ -1286,7 +1274,7 @@ function buildIssueLabelsHTML(issue) {
 function renderRows(issues) {
   const body = document.getElementById('ganttBody');
   if (!issues.length) {
-    body.innerHTML='<tr><td colspan="7" class="no-data">Nenhuma issue nos filtros aplicados.</td></tr>'; return;
+    body.innerHTML='<tr><td colspan="7" class="no-data">Nenhuma task nos filtros aplicados.</td></tr>'; return;
   }
   const todayStr = fmt(TODAY);
   body.innerHTML = issues.map(issue => {
@@ -1545,14 +1533,14 @@ function renderExternalView() {
       </tr>`;
     }).join('') : `<tr class="external-issue-row" style="${isExpanded ? '' : 'display:none'}">
       <td></td>
-      <td colspan="6" class="external-empty-issues">Nenhuma issue vinculada a esta milestone.</td>
+      <td colspan="6" class="external-empty-issues">Nenhuma task vinculada a este sprint.</td>
     </tr>`;
 
     return `<tr class="external-ms-row${isExpanded ? ' expanded' : ''}" data-ms-id="${escAttr(ms.id)}" onclick="toggleExternalMilestone('${encodedId}')">
       <td><button class="external-accordion-btn" type="button" aria-label="Expandir milestone">${isExpanded ? '▾' : '▸'}</button></td>
       <td>
         <span class="ms-name">${esc(ms.name)}</span>
-        <span class="ms-issue-count">${issues.length} issue(s)</span>
+        <span class="ms-issue-count">${issues.length} task(s)</span>
       </td>
       <td class="date-cell">${fmtBR(ms.start)}</td>
       <td class="date-cell ${isOverdue ? 'overdue' : ''}">${fmtBR(ms.end)}</td>
@@ -1580,65 +1568,137 @@ window.toggleExternalMilestone = function(encodedId) {
 };
 
 /* ─── RENDER (MACRO) ─────────────────────────────────────────────────────── */
-function renderMacro() {
-  if (!document.getElementById('macroFrom').value) setDefaultMacroFilters();
-  const phaseFilterEl = document.getElementById('macroPhaseFilter');
-  if (phaseFilterEl && phaseFilterEl.options.length !== phases.length + 1) {
-    const cur = phaseFilterEl.value;
-    phaseFilterEl.innerHTML = '<option value="">Toda fase</option>' +
-      phases.map(p => `<option value="${escAttr(p.id)}">${esc(p.name)}</option>`).join('');
-    phaseFilterEl.value = cur;
-  }
-  buildTimeline('macroFrom','macroTo','macroTlHeader');
-  const mss     = applyMacroFilters();
-  const countEl = document.getElementById('macroCount');
-  if (countEl) countEl.textContent = `${mss.length} milestones`;
-  renderSummaryMacro(mss);
-  const body = document.getElementById('macroBody');
-  if (!mss.length) {
-    body.innerHTML='<tr><td colspan="7" class="no-data">Nenhuma sprint cadastrada. Clique em ⊞ Sprints.</td></tr>'; return;
-  }
+/* Linha de uma Sprint — reaproveitada tanto no detalhe de uma Fase (agrupada
+   por Milestone) quanto, no futuro, em qualquer outra listagem de Sprints. */
+function buildSprintRowHTML(ms) {
+  const {autoProgress, manualOverride, status} = getMsProgress(ms);
+  const displayPct = manualOverride !== null ? manualOverride : autoProgress;
+  const color   = ms.color||'var(--blue)';
+  const sClass  = STATUS_CLASS[status]||'sb-w';
   const todayStr = fmt(TODAY);
-  body.innerHTML = mss.map(ms => {
-    const {autoProgress, manualOverride, status} = getMsProgress(ms);
-    const displayPct = manualOverride !== null ? manualOverride : autoProgress;
-    const color   = ms.color||'var(--blue)';
-    const sClass  = STATUS_CLASS[status]||'sb-w';
-    const isOverdue = ms.end && ms.end < todayStr && status !== 'Concluída';
-    const barHTML = buildBarHTML(ms.start, ms.end, status, displayPct, macroTimeline, isOverdue);
-    const period = periods.find(p => p.id === ms.periodId);
-    const phase  = period ? phases.find(ph => ph.id === period.phaseId) : null;
-    const phaseBadge = (phase || period)
-      ? `<span class="issue-ms-tag" style="background:${(phase?.color||'var(--blue)')}20;color:${phase?.color||'var(--blue)'}">${phase?esc(phase.name):''}${phase&&period?' — ':''}${period?esc(period.name):''}</span>`
-      : '';
-    return `<tr data-ms-id="${ms.id}" class="ms-row" onclick="enterDrill('${ms.id}')">
-      <td style="width:32px"><span class="ms-color-dot" style="background:${color}"></span></td>
+  const isOverdue = ms.end && ms.end < todayStr && status !== 'Concluída';
+  const barHTML = buildBarHTML(ms.start, ms.end, status, displayPct, macroTimeline, isOverdue);
+  return `<tr data-ms-id="${ms.id}" class="ms-row" onclick="enterDrill('${ms.id}')">
+    <td style="width:32px"><span class="ms-color-dot" style="background:${color}"></span></td>
+    <td>
+      <span class="ms-name">${esc(ms.name)}</span>
+      <span class="ms-issue-count">${ms.issueIids?.length||0} tasks</span>
+    </td>
+    <td class="date-cell">${fmtBR(ms.start)}</td>
+    <td class="date-cell ${isOverdue?'overdue':''}">${fmtBR(ms.end)}</td>
+    <td onclick="event.stopPropagation()">
+      <select class="sbadge ${sClass}" onchange="changeMsStatus('${ms.id}',this.value,this)">
+        ${['Não iniciada','Andamento','Pausada','Concluída'].map(s =>
+          `<option value="${s}" ${s===status?'selected':''}>${s}</option>`).join('')}
+      </select>
+    </td>
+    <td class="progress-col" onclick="event.stopPropagation()">
+      <div class="prog-track macro-prog-track" data-ms-id="${ms.id}"
+           onmousedown="startMsDrag(event,'${ms.id}')"
+           ontouchstart="startMsDragTouch(event,'${ms.id}')">
+        <div class="prog-fill" style="width:${displayPct}%;background:${color}"></div>
+        <div class="prog-label">${displayPct}%</div>
+      </div>
+      ${manualOverride !== null && manualOverride !== autoProgress ? `<div class="auto-prog-hint">auto: ${autoProgress}%</div>` : ''}
+    </td>
+    <td class="bar-cell-td"><div class="bar-outer">${barHTML}</div></td>
+  </tr>`;
+}
+
+/* ─── NÍVEL 1: lista de Fases ─────────────────────────────────────────────── */
+function renderFases() {
+  const body = document.getElementById('macroBody');
+  const countEl = document.getElementById('macroCount');
+  if (countEl) countEl.textContent = `${phases.length} fase(s)`;
+  const summaryEl = document.getElementById('summary');
+  if (summaryEl) summaryEl.innerHTML = '';
+  if (!phases.length) {
+    body.innerHTML = '<tr><td colspan="7" class="no-data">Nenhuma fase cadastrada. Clique em 📂 Fases.</td></tr>';
+    return;
+  }
+  const sorted = [...phases].sort((a,b) => (a.order||0)-(b.order||0));
+  body.innerHTML = sorted.map(fase => {
+    const msOfFase = periods.filter(p => p.phaseId === fase.id);
+    const sprintCount = internalMilestones.filter(m => msOfFase.some(p=>p.id===m.periodId)).length;
+    return `<tr class="ms-row" onclick="enterFase('${fase.id}')">
+      <td style="width:32px"><span class="ms-color-dot" style="background:${fase.color||'var(--blue)'}"></span></td>
       <td>
-        <span class="ms-name">${esc(ms.name)}</span>
-        <span class="ms-issue-count">${ms.issueIids?.length||0} issues</span>
-        ${phaseBadge ? `<div class="issue-meta-tags">${phaseBadge}</div>` : ''}
+        <span class="ms-name">${esc(fase.name)}</span>
+        <span class="ms-issue-count">${msOfFase.length} milestone(s) · ${sprintCount} sprint(s)</span>
       </td>
-      <td class="date-cell">${fmtBR(ms.start)}</td>
-      <td class="date-cell ${isOverdue?'overdue':''}">${fmtBR(ms.end)}</td>
-      <td onclick="event.stopPropagation()">
-        <select class="sbadge ${sClass}" onchange="changeMsStatus('${ms.id}',this.value,this)">
-          ${['Não iniciada','Andamento','Pausada','Concluída'].map(s =>
-            `<option value="${s}" ${s===status?'selected':''}>${s}</option>`).join('')}
-        </select>
-      </td>
-      <td class="progress-col" onclick="event.stopPropagation()">
-        <div class="prog-track macro-prog-track" data-ms-id="${ms.id}"
-             onmousedown="startMsDrag(event,'${ms.id}')"
-             ontouchstart="startMsDragTouch(event,'${ms.id}')">
-          <div class="prog-fill" style="width:${displayPct}%;background:${color}"></div>
-          <div class="prog-label">${displayPct}%</div>
-        </div>
-        ${manualOverride !== null && manualOverride !== autoProgress ? `<div class="auto-prog-hint">auto: ${autoProgress}%</div>` : ''}
-      </td>
-      <td class="bar-cell-td"><div class="bar-outer">${barHTML}</div></td>
+      <td class="date-cell">—</td>
+      <td class="date-cell">—</td>
+      <td></td>
+      <td class="progress-col"></td>
+      <td class="bar-cell-td"></td>
     </tr>`;
   }).join('');
 }
+
+/* ─── NÍVEL 2: detalhe de uma Fase — Milestones, cada um com suas Sprints ── */
+let currentFaseId = null;
+function renderFaseDetail() {
+  const fase = phases.find(p => p.id === currentFaseId);
+  if (!fase) { switchView('fases'); return; }
+  if (!document.getElementById('macroFrom').value) setDefaultMacroFilters();
+  buildTimeline('macroFrom','macroTo','macroTlHeader');
+  const msOfFase = periods.filter(p => p.phaseId === fase.id)
+    .sort((a,b) => (a.start||'').localeCompare(b.start||''));
+  const countEl = document.getElementById('macroCount');
+  if (countEl) countEl.textContent = `${msOfFase.length} milestone(s)`;
+  const sprintsInFase = internalMilestones.filter(m => msOfFase.some(p=>p.id===m.periodId));
+  renderSummaryMacro(sprintsInFase);
+  const body = document.getElementById('macroBody');
+  if (!msOfFase.length) {
+    body.innerHTML = '<tr><td colspan="7" class="no-data">Nenhum milestone nesta fase ainda. Clique em 🎯 Milestones.</td></tr>';
+    return;
+  }
+  body.innerHTML = msOfFase.map(period => {
+    const sprints = internalMilestones.filter(m => m.periodId === period.id)
+      .sort((a,b) => (a.start||'').localeCompare(b.start||''));
+    const headerRow = `<tr class="milestone-group-header">
+      <td colspan="7">
+        <span class="ms-color-dot" style="background:${period.color||'var(--blue)'}"></span>
+        <strong>${esc(period.name)}</strong>
+        <span class="ms-issue-count">${fmtBR(period.start)} → ${fmtBR(period.end)} · ${sprints.length} sprint(s)</span>
+        <button class="btn" style="margin-left:8px" onclick="event.stopPropagation();openPeriodFormModal('${period.id}')">✎ Editar</button>
+      </td>
+    </tr>`;
+    const sprintRows = sprints.length
+      ? sprints.map(buildSprintRowHTML).join('')
+      : '<tr><td colspan="7" class="no-data" style="padding:10px 16px;text-align:left">Nenhuma sprint neste milestone ainda.</td></tr>';
+    return headerRow + sprintRows;
+  }).join('');
+}
+
+window.enterFase = function(faseId) {
+  const fase = phases.find(p => p.id === faseId);
+  if (!fase) return;
+  currentView = 'fase'; currentFaseId = faseId; drillMsId = null;
+  document.getElementById('issuesWrap').style.display = 'none';
+  document.getElementById('kanbanWrap').style.display = 'none';
+  document.getElementById('burnupWrap').style.display = 'none';
+  document.getElementById('macroWrap').style.display = '';
+  document.getElementById('issueToolbar').style.display = 'none';
+  document.getElementById('burnupToolbar').style.display = 'none';
+  document.getElementById('macroToolbar').style.display = '';
+  document.getElementById('breadcrumb').style.display = 'flex';
+  document.getElementById('breadcrumbMilestoneSelect').style.display = 'none';
+  const faseNameEl = document.getElementById('breadcrumbFaseName');
+  faseNameEl.style.display = '';
+  faseNameEl.textContent = fase.name;
+  const editBtn = document.getElementById('btnEditDrillMilestone');
+  const allowed = canEditMilestones(userProfile);
+  editBtn.style.display = allowed ? '' : 'none';
+  editBtn.disabled = !allowed;
+  editBtn.onclick = () => openPhaseFormModal(currentFaseId);
+  document.getElementById('btnMilestones').style.display = 'none';
+  document.getElementById('fabFases').classList.add('active');
+  document.getElementById('fabTasks').classList.remove('active');
+  document.getElementById('fabKanban').classList.remove('active');
+  document.getElementById('sprintHistory').style.display = 'none';
+  renderFaseDetail();
+};
 
 function getIssuesForMilestone(ms) {
   const iids = new Set((ms.issueIids || []).map(Number));
@@ -1679,7 +1739,7 @@ function renderSprintHistory(ms) {
     : 'Demandas concluídas desta sprint';
 
   if (!rows.length) {
-    list.innerHTML = '<p class="history-empty">Nenhuma issue concluída nesta sprint.</p>';
+    list.innerHTML = '<p class="history-empty">Nenhuma task concluída nesta sprint.</p>';
     return;
   }
 
@@ -1751,7 +1811,7 @@ window.changeMsStatus = function(msId, val, sel) {
     // igual ao comportamento já existente para issues individuais.
     internalMilestones[idx].manualProgressPct = 100;
   }
-  saveMilestonesLocal(); saveToCentralData(); renderMacro();
+  saveMilestonesLocal(); saveToCentralData(); refreshMacroArea();
 };
 
 function makeDrag(taskId, el) {
@@ -1828,7 +1888,7 @@ window.startMsDrag = function(e, msId) {
       const idx = internalMilestones.findIndex(m=>m.id===msId);
       if (idx !== -1) internalMilestones[idx] = { ...internalMilestones[idx], manualProgressPct: lastP };
     }
-    saveMilestonesLocal(); saveToCentralData(); renderMacro();
+    saveMilestonesLocal(); saveToCentralData(); refreshMacroArea();
     document.removeEventListener('mousemove',onMove); document.removeEventListener('mouseup',onUp);
   };
   onMove(e);
@@ -1854,7 +1914,7 @@ window.startMsDragTouch = function(e, msId) {
       const idx = internalMilestones.findIndex(m=>m.id===msId);
       if (idx !== -1) internalMilestones[idx] = { ...internalMilestones[idx], manualProgressPct: lastP };
     }
-    saveMilestonesLocal(); saveToCentralData(); renderMacro();
+    saveMilestonesLocal(); saveToCentralData(); refreshMacroArea();
     document.removeEventListener('touchmove',onMove); document.removeEventListener('touchend',onEnd);
   };
   document.addEventListener('touchmove',onMove,{passive:false});
@@ -1973,7 +2033,7 @@ function renderMsList() {
       <span class="ms-list-dot" style="background:${ms.color||'#2e6fcc'}"></span>
       <div class="ms-list-info">
         <span class="ms-list-name">${esc(ms.name)}</span>
-        <span class="ms-list-meta">${fmtBR(ms.start)} → ${fmtBR(ms.end)} · ${ms.issueIids?.length||0} issues · <b>${ms.status}</b></span>
+        <span class="ms-list-meta">${fmtBR(ms.start)} → ${fmtBR(ms.end)} · ${ms.issueIids?.length||0} tasks · <b>${ms.status}</b></span>
       </div>
       <div class="ms-list-actions">
         <button class="btn" onclick="editMilestone('${ms.id}')">✎ Editar</button>
@@ -1987,7 +2047,7 @@ window.deleteMilestone = function(id) {
   if (!confirm('Remover esta sprint?')) return;
   internalMilestones=internalMilestones.filter(m=>m.id!==id);
   saveMilestonesLocal(); saveToCentralData(); renderMsList();
-  if (currentView==='macro') renderMacro();
+  if (currentView==='fases' || currentView==='fase') refreshMacroArea();
 };
 window.saveMilestone = async function() {
   const saveBtn = document.getElementById('btnSaveMilestone');
@@ -2031,7 +2091,7 @@ window.saveMilestone = async function() {
     saveMilestonesLocal(); await saveToCentralData();
     closeMsFormModal(); clearMsForm(); renderMsList();
     setDefaultMacroFilters();
-    if (currentView==='macro') renderMacro();
+    if (currentView==='fases' || currentView==='fase') refreshMacroArea();
     if (currentView==='drill' && drillMsId === savedMsId) enterDrill(savedMsId);
     showMsSaveFeedback('Sprint salva.');
   } catch(e) {
@@ -2063,7 +2123,7 @@ function populateIssuePicker() {
       <span class="picker-dates">${fmtBR(issue.start)} → ${fmtBR(issue.end)}</span>`;
     picker.appendChild(row);
   });
-  if (!shown.length) picker.innerHTML='<p class="picker-empty">Nenhuma issue encontrada.</p>';
+  if (!shown.length) picker.innerHTML='<p class="picker-empty">Nenhuma task encontrada.</p>';
 }
 window.toggleIssue=function(iid,checkbox){
   if (checkbox.checked) selectedIssueIids.add(Number(iid)); else selectedIssueIids.delete(Number(iid));
@@ -2341,39 +2401,82 @@ window.openPhasesModal = function() {
 window.closePhasesModal = function() {
   document.getElementById('phasesModal').style.display='none';
   document.getElementById('phasesModalBackdrop').style.display='none';
+  closePhaseFormModal();
 };
 function renderPhasesList() {
   const list = document.getElementById('phasesList');
   if (!list) return;
-  list.innerHTML = phases.length ? phases.map((p,i) => `
+  list.innerHTML = phases.length ? phases.map((p) => `
     <div class="ms-list-item">
       <span class="ms-list-dot" style="background:${esc(p.color||'var(--blue)')}"></span>
       <div class="ms-list-info">
-        <input type="text" value="${escAttr(p.name)}" style="width:100%" onchange="renamePhase(${i}, this.value)" />
+        <span class="ms-list-name">${esc(p.name)}</span>
+        <span class="ms-list-meta">${(periods.filter(pd=>pd.phaseId===p.id)).length} milestone(s)</span>
       </div>
       <div class="ms-list-actions">
-        <div class="color-palette">${MS_COLOR_POOL.map(c => `<button type="button" class="color-swatch ${c===p.color?'selected':''}" style="background:${c}" onclick="recolorPhase(${i},'${c}')"></button>`).join('')}</div>
-        <button class="btn btn-danger" onclick="deletePhase(${i})">✕</button>
+        <button class="btn" onclick="openPhaseFormModal('${escAttr(p.id)}')">✎ Editar</button>
+        <button class="btn btn-danger" onclick="deletePhase('${escAttr(p.id)}')">✕</button>
       </div>
-    </div>`).join('') : '<p class="modal-empty">Nenhuma fase cadastrada — adicione a primeira abaixo.</p>';
+    </div>`).join('') : '<p class="modal-empty">Nenhuma fase cadastrada ainda.</p>';
 }
-function _savePhases() {
+let editingPhaseId = null;
+window.openPhaseFormModal = function(id) {
+  if (id) {
+    const p = phases.find(x=>x.id===id); if (!p) return;
+    editingPhaseId = id;
+    document.getElementById('phaseName').value = p.name;
+    selectPhaseColor(p.color);
+    document.getElementById('phaseFormTitle').textContent = 'Editar Fase';
+  } else {
+    editingPhaseId = null;
+    document.getElementById('phaseName').value = '';
+    selectPhaseColor();
+    document.getElementById('phaseFormTitle').textContent = 'Nova Fase';
+  }
+  renderPhaseColorPalette();
+  document.getElementById('phaseFormModal').style.display='';
+  document.getElementById('phaseFormModalBackdrop').style.display='';
+};
+window.closePhaseFormModal = function() {
+  document.getElementById('phaseFormModal').style.display='none';
+  document.getElementById('phaseFormModalBackdrop').style.display='none';
+  editingPhaseId = null;
+};
+function selectPhaseColor(color = MS_COLOR_POOL[0]) {
+  document.getElementById('phaseColor').value = MS_COLOR_POOL.includes(color) ? color : MS_COLOR_POOL[0];
+  renderPhaseColorPalette();
+}
+function renderPhaseColorPalette() {
+  const palette = document.getElementById('phaseColorPalette');
+  if (!palette) return;
+  const selected = document.getElementById('phaseColor')?.value || MS_COLOR_POOL[0];
+  palette.innerHTML = MS_COLOR_POOL.map(c =>
+    `<button type="button" class="color-swatch ${c===selected?'selected':''}" style="background:${c}" onclick="selectPhaseColor('${c}')"></button>`
+  ).join('');
+}
+window.savePhase = function() {
+  const name = document.getElementById('phaseName').value.trim();
+  const color = MS_COLOR_POOL.includes(document.getElementById('phaseColor').value) ? document.getElementById('phaseColor').value : MS_COLOR_POOL[0];
+  if (!name) { alert('Informe o nome da fase.'); return; }
+  if (editingPhaseId) {
+    const idx = phases.findIndex(p=>p.id===editingPhaseId);
+    if (idx!==-1) phases[idx] = { ...phases[idx], name, color };
+  } else {
+    phases.push({ id: 'phase_'+Date.now(), name, color, order: phases.length });
+  }
+  saveToCentralData();
+  closePhaseFormModal();
+  renderPhasesList();
+  if (currentView==='fases' || currentView==='fase') refreshMacroArea();
+  if (currentView==='fase') renderFaseDetail();
+};
+window.deletePhase = function(id) {
+  if (!confirm('Remover esta fase? Milestones vinculados a ela ficam sem fase.')) return;
+  phases = phases.filter(p=>p.id!==id);
+  periods.forEach(p => { if (p.phaseId === id) p.phaseId = null; });
   saveToCentralData();
   renderPhasesList();
-  if (currentView==='macro') renderMacro();
-}
-window.renamePhase = function(i, name) { if (!phases[i]) return; phases[i] = {...phases[i], name}; _savePhases(); };
-window.recolorPhase = function(i, color) { if (!phases[i]) return; phases[i] = {...phases[i], color}; _savePhases(); };
-window.deletePhase = function(i) {
-  const removed = phases[i]; if (!removed) return;
-  if (!confirm('Remover esta fase? Milestones vinculados a ela ficam sem fase.')) return;
-  phases.splice(i,1);
-  periods.forEach(p => { if (p.phaseId === removed.id) p.phaseId = null; });
-  _savePhases();
-};
-window.addPhase = function() {
-  phases.push({ id: 'phase_'+Date.now(), name: 'Nova fase', color: MS_COLOR_POOL[phases.length % MS_COLOR_POOL.length], order: phases.length });
-  _savePhases();
+  if (currentView==='fases' || currentView==='fase') refreshMacroArea();
 };
 
 /* ─── MODAL: MILESTONES (período — entre Fase e Sprint) ──────────────────── */
@@ -2385,45 +2488,102 @@ window.openPeriodsModal = function() {
 window.closePeriodsModal = function() {
   document.getElementById('periodsModal').style.display='none';
   document.getElementById('periodsModalBackdrop').style.display='none';
+  closePeriodFormModal();
 };
 function renderPeriodsList() {
   const list = document.getElementById('periodsList');
   if (!list) return;
-  list.innerHTML = periods.length ? periods.map((p,i) => `
+  list.innerHTML = periods.length ? periods.map((p) => {
+    const phaseName = phases.find(ph=>ph.id===p.phaseId)?.name || '(sem fase)';
+    return `
     <div class="ms-list-item">
       <span class="ms-list-dot" style="background:${esc(p.color||'var(--blue)')}"></span>
       <div class="ms-list-info">
-        <input type="text" value="${escAttr(p.name)}" style="width:100%;margin-bottom:4px" onchange="updatePeriod(${i},'name',this.value)" />
-        <span class="ms-list-meta">
-          <select onchange="updatePeriod(${i},'phaseId',this.value)">
-            <option value="">(sem fase)</option>
-            ${phases.map(ph => `<option value="${escAttr(ph.id)}" ${ph.id===p.phaseId?'selected':''}>${esc(ph.name)}</option>`).join('')}
-          </select>
-          <input type="date" value="${p.start||''}" onchange="updatePeriod(${i},'start',this.value)" />
-          →
-          <input type="date" value="${p.end||''}" onchange="updatePeriod(${i},'end',this.value)" />
-        </span>
+        <span class="ms-list-name">${esc(p.name)}</span>
+        <span class="ms-list-meta">${esc(phaseName)} · ${fmtBR(p.start)} → ${fmtBR(p.end)}</span>
       </div>
-      <div class="ms-list-actions"><button class="btn btn-danger" onclick="deletePeriod(${i})">✕</button></div>
-    </div>`).join('') : '<p class="modal-empty">Nenhum milestone cadastrado — adicione o primeiro abaixo.</p>';
+      <div class="ms-list-actions">
+        <button class="btn" onclick="openPeriodFormModal('${escAttr(p.id)}')">✎ Editar</button>
+        <button class="btn btn-danger" onclick="deletePeriod('${escAttr(p.id)}')">✕</button>
+      </div>
+    </div>`;
+  }).join('') : '<p class="modal-empty">Nenhum milestone cadastrado ainda.</p>';
 }
-function _savePeriods() {
+let editingPeriodId = null;
+function populatePeriodPhaseSelect(selectedId) {
+  document.getElementById('periodPhase').innerHTML = phases.map(ph =>
+    `<option value="${escAttr(ph.id)}" ${ph.id===selectedId?'selected':''}>${esc(ph.name)}</option>`
+  ).join('') || '<option value="">(cadastre uma fase primeiro)</option>';
+}
+window.openPeriodFormModal = function(id) {
+  if (id) {
+    const p = periods.find(x=>x.id===id); if (!p) return;
+    editingPeriodId = id;
+    document.getElementById('periodName').value = p.name;
+    document.getElementById('periodStart').value = p.start||'';
+    document.getElementById('periodEnd').value = p.end||'';
+    selectPeriodColor(p.color);
+    populatePeriodPhaseSelect(p.phaseId);
+    document.getElementById('periodFormTitle').textContent = 'Editar Milestone';
+  } else {
+    editingPeriodId = null;
+    document.getElementById('periodName').value = '';
+    document.getElementById('periodStart').value = '';
+    document.getElementById('periodEnd').value = '';
+    selectPeriodColor();
+    populatePeriodPhaseSelect(phases[0]?.id || '');
+    document.getElementById('periodFormTitle').textContent = 'Novo Milestone';
+  }
+  renderPeriodColorPalette();
+  document.getElementById('periodFormModal').style.display='';
+  document.getElementById('periodFormModalBackdrop').style.display='';
+};
+window.closePeriodFormModal = function() {
+  document.getElementById('periodFormModal').style.display='none';
+  document.getElementById('periodFormModalBackdrop').style.display='none';
+  editingPeriodId = null;
+};
+function selectPeriodColor(color = MS_COLOR_POOL[0]) {
+  document.getElementById('periodColor').value = MS_COLOR_POOL.includes(color) ? color : MS_COLOR_POOL[0];
+  renderPeriodColorPalette();
+}
+function renderPeriodColorPalette() {
+  const palette = document.getElementById('periodColorPalette');
+  if (!palette) return;
+  const selected = document.getElementById('periodColor')?.value || MS_COLOR_POOL[0];
+  palette.innerHTML = MS_COLOR_POOL.map(c =>
+    `<button type="button" class="color-swatch ${c===selected?'selected':''}" style="background:${c}" onclick="selectPeriodColor('${c}')"></button>`
+  ).join('');
+}
+window.savePeriod = function() {
+  const name  = document.getElementById('periodName').value.trim();
+  const start = document.getElementById('periodStart').value || null;
+  const end   = document.getElementById('periodEnd').value || null;
+  const phaseId = document.getElementById('periodPhase').value || null;
+  const color = MS_COLOR_POOL.includes(document.getElementById('periodColor').value) ? document.getElementById('periodColor').value : MS_COLOR_POOL[0];
+  if (!name)    { alert('Informe o nome do milestone.'); return; }
+  if (!phaseId) { alert('Selecione a fase.'); return; }
+  if (editingPeriodId) {
+    const idx = periods.findIndex(p=>p.id===editingPeriodId);
+    if (idx!==-1) periods[idx] = { ...periods[idx], name, start, end, phaseId, color };
+  } else {
+    periods.push({ id: 'period_'+Date.now(), name, start, end, phaseId, color });
+  }
+  saveToCentralData();
+  closePeriodFormModal();
+  renderPeriodsList();
+  if (currentView==='fases' || currentView==='fase') refreshMacroArea();
+  if (currentView==='fase') renderFaseDetail();
+};
+window.deletePeriod = function(id) {
+  if (!confirm('Remover este milestone? Sprints vinculados a ele ficam sem milestone.')) return;
+  periods = periods.filter(p=>p.id!==id);
+  internalMilestones.forEach(m => { if (m.periodId === id) m.periodId = null; });
+  saveMilestonesLocal();
   saveToCentralData();
   renderPeriodsList();
-  if (currentView==='macro') renderMacro();
-}
-window.updatePeriod = function(i, field, value) { if (!periods[i]) return; periods[i] = {...periods[i], [field]: value || null}; _savePeriods(); };
-window.deletePeriod = function(i) {
-  const removed = periods[i]; if (!removed) return;
-  if (!confirm('Remover este milestone? Sprints vinculados a ele ficam sem milestone.')) return;
-  periods.splice(i,1);
-  internalMilestones.forEach(m => { if (m.periodId === removed.id) m.periodId = null; });
-  saveMilestonesLocal();
-  _savePeriods();
-};
-window.addPeriod = function() {
-  periods.push({ id: 'period_'+Date.now(), name: 'Novo milestone', color: 'var(--blue)', start: null, end: null, phaseId: phases[0]?.id || null });
-  _savePeriods();
+  if (currentView==='fases' || currentView==='fase') refreshMacroArea();
+  if (currentView==='fase') renderFaseDetail();
 };
 
 /* ─── MODAL: PROJETOS ARQUIVADOS (admin) ─────────────────────────────────── */
@@ -2753,17 +2913,44 @@ function renderBurnup() {
   const blue = cs.getPropertyValue('--blue').trim() || '#2e6fcc';
   const green = cs.getPropertyValue('--green').trim() || '#3a7d1e';
 
+  const gridColor = cs.getPropertyValue('--border2').trim() || 'rgba(128,128,128,0.2)';
   if (burnupChartInstance) burnupChartInstance.destroy();
   burnupChartInstance = new Chart(canvas.getContext('2d'), {
     type: 'line',
     data: {
       labels,
       datasets: [
-        { label: 'Escopo (pts)', data: scopeData, borderColor: blue, backgroundColor: blue, tension: 0.15, pointRadius: 0 },
-        { label: 'Concluído (pts)', data: doneData, borderColor: green, backgroundColor: green, tension: 0.15, pointRadius: 0 },
+        { label: 'Escopo (pts)', data: scopeData, borderColor: blue, backgroundColor: blue, tension: 0.15, pointRadius: 2, pointHoverRadius: 6 },
+        { label: 'Concluído (pts)', data: doneData, borderColor: green, backgroundColor: green, tension: 0.15, pointRadius: 2, pointHoverRadius: 6 },
       ],
     },
-    options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } } },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      scales: {
+        x: { grid: { display: true, color: gridColor } },
+        y: { beginAtZero: true, grid: { display: true, color: gridColor } },
+      },
+      plugins: {
+        tooltip: {
+          callbacks: {
+            title: (items) => {
+              const i = items[0]?.dataIndex; if (i==null) return '';
+              return series[i].date.toLocaleDateString('pt-BR', { day:'2-digit', month:'long', year:'numeric' });
+            },
+            afterBody: (items) => {
+              const i = items[0]?.dataIndex; if (i==null) return '';
+              const remaining = series[i].scope - series[i].done;
+              return `Restante: ${remaining} pt(s)`;
+            },
+          },
+        },
+      },
+      onClick: (evt, _active, chart) => {
+        const points = chart.getElementsAtEventForMode(evt, 'index', { intersect:false }, true);
+        if (!points.length) return;
+        showBurnupDayDetail(series[points[0].index].date);
+      },
+    },
   });
   const countEl = document.getElementById('burnupCount');
   if (countEl) {
@@ -2772,6 +2959,37 @@ function renderBurnup() {
     countEl.textContent = `${totalDone}/${totalScope} pts concluídos`;
   }
 }
+/* "Detalhar os dados" (item 7): clicar num ponto do gráfico lista as tasks
+   que entraram no escopo ou foram concluídas naquele dia exato. */
+function sameDay(d1, d2) {
+  return !!d1 && !!d2 && d1.getFullYear()===d2.getFullYear() && d1.getMonth()===d2.getMonth() && d1.getDate()===d2.getDate();
+}
+function showBurnupDayDetail(date) {
+  const panel = document.getElementById('burnupDetailPanel');
+  const list  = document.getElementById('burnupDetailList');
+  const title = document.getElementById('burnupDetailTitle');
+  if (!panel || !list) return;
+  const created   = allIssues.filter(t => sameDay(tsToDate(t.createdAt), date));
+  const completed = allIssues.filter(t => sameDay(tsToDate(t.completedAt), date));
+  title.textContent = `Tasks em ${date.toLocaleDateString('pt-BR',{day:'2-digit',month:'long',year:'numeric'})}`;
+  const rows = [
+    ...created.map(t => ({ t, label: 'entrou no escopo' })),
+    ...completed.map(t => ({ t, label: 'concluída' })),
+  ];
+  list.innerHTML = rows.length ? rows.map(r => `
+    <div class="history-item">
+      <span class="history-iid">#${r.t.iid}</span>
+      <div class="history-main">
+        <span>${esc(r.t.title)}</span>
+        <span class="history-meta">${r.label} · ${r.t.points||0} pt</span>
+      </div>
+    </div>`).join('') : '<p class="history-empty">Nenhuma task nessa data.</p>';
+  panel.style.display = '';
+}
+window.closeBurnupDayDetail = function() {
+  const panel = document.getElementById('burnupDetailPanel');
+  if (panel) panel.style.display = 'none';
+};
 window.resetBurnupFilters = function() {
   document.getElementById('burnupFrom').value = '';
   document.getElementById('burnupTo').value = '';
@@ -3035,8 +3253,8 @@ function setupFilterListeners() {
   ['filterState','filterPriority','filterMine'].forEach(id=>{
     const el=document.getElementById(id); if(el) el.addEventListener('change',render);
   });
-  ['macroFrom','macroTo','macroSearch'].forEach(id=>{
-    const el=document.getElementById(id); if(el) el.addEventListener('input',renderMacro);
+  ['macroFrom','macroTo'].forEach(id=>{
+    const el=document.getElementById(id); if(el) el.addEventListener('input',refreshMacroArea);
   });
 }
 
@@ -3115,7 +3333,7 @@ async function inicializarApp() {
     updateProjectBadge();
     subscribeTasks();
 
-    switchView('macro');
+    switchView('fases');
     setupFilterListeners();
   });
 }

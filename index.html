@@ -26,6 +26,7 @@
                 <span class="breadcrumb-sep">/</span>
                 <select class="breadcrumb-current breadcrumb-select" id="breadcrumbMilestoneSelect"
                     onchange="changeDrillMilestone(this.value)" title="Alternar sprint"></select>
+                <span class="breadcrumb-current" id="breadcrumbFaseName" style="display:none"></span>
                 <button class="btn breadcrumb-edit" id="btnEditDrillMilestone" onclick="editDrillMilestone()" style="display:none">✎ Editar</button>
             </nav>
         </div>
@@ -53,7 +54,7 @@
 
     <div class="api-config-bar" id="configBar" style="display:none"></div>
 
-    <!-- TOOLBAR (issues) -->
+    <!-- TOOLBAR (tasks) -->
     <div class="config-bar" id="issueToolbar">
         <label class="toolbar-label">Filtros</label>
         <input type="date" id="filterFrom" title="Data inicial" />
@@ -89,20 +90,13 @@
         <span id="filterCount" style="margin-left:auto;font-size:10px;color:var(--text3)"></span>
     </div>
 
-    <!-- TOOLBAR (macro milestones) -->
+    <!-- TOOLBAR (Fases/Fase detail) -->
     <div class="config-bar" id="macroToolbar" style="display:none">
         <label class="toolbar-label">Linha do Tempo</label>
         <input type="date" id="macroFrom" title="Data inicial" />
         <input type="date" id="macroTo" title="Data final" />
         <button class="btn" onclick="changeMacroWeek(-30)">◀</button>
         <button class="btn" onclick="changeMacroWeek(30)">▶</button>
-        <select id="macroPhaseFilter" onchange="onMacroPhaseChange()">
-            <option value="">Toda fase</option>
-        </select>
-        <select id="macroPeriodFilter" onchange="renderMacro()">
-            <option value="">Todo milestone</option>
-        </select>
-        <input type="text" id="macroSearch" placeholder="Buscar sprint…" style="min-width:170px" />
         <button class="btn" onclick="resetMacroFilters()">↺ Resetar</button>
         <span id="macroCount" style="margin-left:auto;font-size:10px;color:var(--text3)"></span>
     </div>
@@ -168,7 +162,7 @@
         </section>
     </main>
 
-    <!-- MACRO VIEW -->
+    <!-- FASES VIEW -->
     <div class="wrap" id="macroWrap" style="display:none">
         <table>
             <thead>
@@ -196,7 +190,7 @@
         </table>
     </div>
 
-    <!-- ISSUES VIEW -->
+    <!-- TASKS VIEW (Gantt) -->
     <div class="wrap" id="issuesWrap">
         <table>
             <thead>
@@ -246,6 +240,16 @@
         <div class="burnup-chart-wrap">
             <canvas id="burnupCanvas"></canvas>
         </div>
+        <section class="history-panel" id="burnupDetailPanel" style="display:none">
+            <div class="history-header">
+                <div>
+                    <h2 class="history-title" id="burnupDetailTitle">Detalhe do dia</h2>
+                    <p class="history-subtitle">Clique num ponto do gráfico pra ver as tasks daquele dia</p>
+                </div>
+                <button class="modal-close" onclick="closeBurnupDayDetail()">✕</button>
+            </div>
+            <div class="history-list" id="burnupDetailList"></div>
+        </section>
     </div>
 
     <!-- =============================================
@@ -337,8 +341,8 @@
     <!-- =============================================
      MODAL: Colunas do Kanban (configurável por projeto)
      ============================================= -->
-    <div class="modal-backdrop" id="kanbanColumnsModalBackdrop" onclick="closeKanbanColumnsModal()" style="display:none"></div>
-    <div class="modal" id="kanbanColumnsModal" style="display:none">
+    <div class="modal-backdrop modal-over-cfg" id="kanbanColumnsModalBackdrop" onclick="closeKanbanColumnsModal()" style="display:none"></div>
+    <div class="modal modal-over-cfg" id="kanbanColumnsModal" style="display:none">
         <div class="modal-header">
             <h2 class="modal-title">⊟ Colunas do Kanban</h2>
             <button class="modal-close" onclick="closeKanbanColumnsModal()">✕</button>
@@ -352,8 +356,8 @@
     <!-- =============================================
      MODAL: Tags (cadastro pelo admin, por projeto)
      ============================================= -->
-    <div class="modal-backdrop" id="tagsModalBackdrop" onclick="closeTagsModal()" style="display:none"></div>
-    <div class="modal" id="tagsModal" style="display:none">
+    <div class="modal-backdrop modal-over-cfg" id="tagsModalBackdrop" onclick="closeTagsModal()" style="display:none"></div>
+    <div class="modal modal-over-cfg" id="tagsModal" style="display:none">
         <div class="modal-header">
             <h2 class="modal-title">🏷 Tags</h2>
             <button class="modal-close" onclick="closeTagsModal()">✕</button>
@@ -367,38 +371,108 @@
     <!-- =============================================
      MODAL: Fases (nível acima do Milestone)
      ============================================= -->
-    <div class="modal-backdrop" id="phasesModalBackdrop" onclick="closePhasesModal()" style="display:none"></div>
-    <div class="modal" id="phasesModal" style="display:none">
+    <div class="modal-backdrop modal-over-cfg" id="phasesModalBackdrop" onclick="closePhasesModal()" style="display:none"></div>
+    <div class="modal modal-over-cfg" id="phasesModal" style="display:none">
         <div class="modal-header">
             <h2 class="modal-title">📂 Fases</h2>
             <button class="modal-close" onclick="closePhasesModal()">✕</button>
         </div>
         <div class="modal-section" id="phasesList"></div>
         <div class="modal-footer">
-            <button class="btn btn-new-ms" onclick="addPhase()">＋ Nova Fase</button>
+            <button class="btn btn-new-ms" onclick="openPhaseFormModal(null)">＋ Nova Fase</button>
+        </div>
+    </div>
+
+    <!-- =============================================
+     MODAL: Formulário de Fase (Nova / Editar)
+     ============================================= -->
+    <div class="modal-backdrop modal-backdrop-inner modal-over-cfg" id="phaseFormModalBackdrop" onclick="closePhaseFormModal()" style="display:none"></div>
+    <div class="modal modal-form-floating modal-over-cfg" id="phaseFormModal" style="display:none">
+        <div class="modal-header">
+            <h2 class="modal-title" id="phaseFormTitle">Nova Fase</h2>
+            <button class="modal-close" onclick="closePhaseFormModal()">✕</button>
+        </div>
+        <div class="modal-form-section">
+            <div class="form-row">
+                <div class="form-group" style="flex:2">
+                    <label class="form-label">Nome *</label>
+                    <input type="text" id="phaseName" placeholder="Ex: Fase 1" />
+                </div>
+                <div class="form-group">
+                    <label class="form-label">Cor</label>
+                    <input type="hidden" id="phaseColor" value="#2e6fcc" />
+                    <div class="color-palette" id="phaseColorPalette"></div>
+                </div>
+            </div>
+            <div class="form-actions">
+                <button class="btn" onclick="closePhaseFormModal()">Cancelar</button>
+                <button class="btn primary" onclick="savePhase()">Salvar fase</button>
+            </div>
         </div>
     </div>
 
     <!-- =============================================
      MODAL: Milestones (entre Fase e Sprint)
      ============================================= -->
-    <div class="modal-backdrop" id="periodsModalBackdrop" onclick="closePeriodsModal()" style="display:none"></div>
-    <div class="modal" id="periodsModal" style="display:none">
+    <div class="modal-backdrop modal-over-cfg" id="periodsModalBackdrop" onclick="closePeriodsModal()" style="display:none"></div>
+    <div class="modal modal-over-cfg" id="periodsModal" style="display:none">
         <div class="modal-header">
             <h2 class="modal-title">🎯 Milestones</h2>
             <button class="modal-close" onclick="closePeriodsModal()">✕</button>
         </div>
         <div class="modal-section" id="periodsList"></div>
         <div class="modal-footer">
-            <button class="btn btn-new-ms" onclick="addPeriod()">＋ Novo Milestone</button>
+            <button class="btn btn-new-ms" onclick="openPeriodFormModal(null)">＋ Novo Milestone</button>
+        </div>
+    </div>
+
+    <!-- =============================================
+     MODAL: Formulário de Milestone (Novo / Editar)
+     ============================================= -->
+    <div class="modal-backdrop modal-backdrop-inner modal-over-cfg" id="periodFormModalBackdrop" onclick="closePeriodFormModal()" style="display:none"></div>
+    <div class="modal modal-form-floating modal-over-cfg" id="periodFormModal" style="display:none">
+        <div class="modal-header">
+            <h2 class="modal-title" id="periodFormTitle">Novo Milestone</h2>
+            <button class="modal-close" onclick="closePeriodFormModal()">✕</button>
+        </div>
+        <div class="modal-form-section">
+            <div class="form-row">
+                <div class="form-group" style="flex:2">
+                    <label class="form-label">Nome *</label>
+                    <input type="text" id="periodName" placeholder="Ex: Q1 2027" />
+                </div>
+                <div class="form-group">
+                    <label class="form-label">Cor</label>
+                    <input type="hidden" id="periodColor" value="#2e6fcc" />
+                    <div class="color-palette" id="periodColorPalette"></div>
+                </div>
+            </div>
+            <div class="form-row">
+                <div class="form-group">
+                    <label class="form-label">Fase *</label>
+                    <select id="periodPhase"></select>
+                </div>
+                <div class="form-group">
+                    <label class="form-label">Início</label>
+                    <input type="date" id="periodStart" />
+                </div>
+                <div class="form-group">
+                    <label class="form-label">Fim</label>
+                    <input type="date" id="periodEnd" />
+                </div>
+            </div>
+            <div class="form-actions">
+                <button class="btn" onclick="closePeriodFormModal()">Cancelar</button>
+                <button class="btn primary" onclick="savePeriod()">Salvar milestone</button>
+            </div>
         </div>
     </div>
 
     <!-- =============================================
      MODAL: Projetos Arquivados (admin)
      ============================================= -->
-    <div class="modal-backdrop" id="archivedProjectsModalBackdrop" onclick="closeArchivedProjectsModal()" style="display:none"></div>
-    <div class="modal" id="archivedProjectsModal" style="display:none">
+    <div class="modal-backdrop modal-over-cfg" id="archivedProjectsModalBackdrop" onclick="closeArchivedProjectsModal()" style="display:none"></div>
+    <div class="modal modal-over-cfg" id="archivedProjectsModal" style="display:none">
         <div class="modal-header">
             <h2 class="modal-title">🗄 Projetos Arquivados</h2>
             <button class="modal-close" onclick="closeArchivedProjectsModal()">✕</button>
@@ -522,10 +596,9 @@
 
     <!-- VIEW SWITCHER (FAB) -->
     <div class="view-fab" id="viewFab">
-        <button class="fab-btn active" id="fabMacro" onclick="switchView('macro')" title="Visão macro (milestones)">Macro</button>
-        <button class="fab-btn" id="fabIssues" onclick="switchView('issues')" title="Visão de issues">Issues</button>
+        <button class="fab-btn active" id="fabFases" onclick="switchView('fases')" title="Fases do projeto">Fases</button>
+        <button class="fab-btn" id="fabTasks" onclick="switchView('tasks')" title="Tasks (Gantt + burn-up)">Tasks</button>
         <button class="fab-btn" id="fabKanban" onclick="switchView('kanban')" title="Kanban">Kanban</button>
-        <button class="fab-btn" id="fabBurnup" onclick="switchView('burnup')" title="Burn-up">Burn-up</button>
     </div>
 
     <!-- =============================================
