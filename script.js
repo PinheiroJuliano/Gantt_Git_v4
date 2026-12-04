@@ -44,6 +44,7 @@ let db                = null;
 let externalTimeline  = null;
 let externalExpandedMilestones = new Set();
 let taskUnsubscribe   = null;  // unsubscribe() do listener onSnapshot ativo em gantt/{projectDocId}/tasks
+let msSaveFeedbackTimer = null;  // timer do aviso "Sprint salva." no formulário
 
 const IS_EXTERNAL_MODE = new URLSearchParams(window.location.search).has('externo') ||
                          new URLSearchParams(window.location.search).has('external');
@@ -772,7 +773,7 @@ function subscribeTasks() {
     render();
     if (currentView === 'fases' || currentView === 'fase') refreshMacroArea();
     if (currentView === 'kanban') renderKanban();
-    if (currentView === 'burnup') renderBurnup();
+    if (currentView === 'acompanhamento') { renderBurnup(); renderAcompanhamentoGantt(); }
   }, err => console.error('Erro ao observar tasks:', err));
 }
 
@@ -884,7 +885,7 @@ async function switchProject(projectId) {
 
   updateProjectBadge();
   renderProjectSelector();
-  switchView('fases');
+  switchView('acompanhamento');
 }
 
 function updateProjectBadge() {
@@ -894,8 +895,11 @@ function updateProjectBadge() {
 }
 
 /* ─── VIEW SWITCHER ─────────────────────────────────────────────────────── */
-let currentView = 'fases';
+let currentView = 'acompanhamento';
 let drillMsId   = null;
+// De onde "Voltar" deve devolver ao saír do drill de uma Sprint — Acompanhamento
+// e o detalhe de Fase são os dois pontos de entrada pro drill hoje.
+let drillOrigin = { view: 'acompanhamento', faseId: null };
 let editingMsId = null;
 let selectedIssueIids = new Set();
 
@@ -906,6 +910,7 @@ window.switchView = function(view) {
   const issuesWrap = document.getElementById('issuesWrap');
   const kanbanWrap = document.getElementById('kanbanWrap');
   const burnupWrap = document.getElementById('burnupWrap');
+  const acompWrap  = document.getElementById('acompanhamentoWrap');
   const macroTb    = document.getElementById('macroToolbar');
   const issueTb    = document.getElementById('issueToolbar');
   const burnupTb   = document.getElementById('burnupToolbar');
@@ -913,11 +918,12 @@ window.switchView = function(view) {
   const btnMs      = document.getElementById('btnMilestones');
   const drillEditBtn = document.getElementById('btnEditDrillMilestone');
   const fabFases   = document.getElementById('fabFases');
+  const fabAcomp   = document.getElementById('fabAcompanhamento');
   const fabTasks   = document.getElementById('fabTasks');
   const fabKanban  = document.getElementById('fabKanban');
   const history    = document.getElementById('sprintHistory');
-  const allWraps   = [macroWrap, issuesWrap, kanbanWrap, burnupWrap];
-  const allFabs    = [fabFases, fabTasks, fabKanban];
+  const allWraps   = [macroWrap, issuesWrap, kanbanWrap, burnupWrap, acompWrap];
+  const allFabs    = [fabFases, fabAcomp, fabTasks, fabKanban];
   allWraps.forEach(w => { if (w) w.style.display = 'none'; });
   allFabs.forEach(f => { if (f) f.classList.remove('active'); });
   if (macroTb) macroTb.style.display = 'none';
@@ -926,21 +932,28 @@ window.switchView = function(view) {
   breadcrumb.style.display='none'; btnMs.style.display='none';
   if (drillEditBtn) drillEditBtn.style.display='none';
   if (history) history.style.display='none';
+  const faseActions = document.getElementById('faseDetailActions');
+  if (faseActions) faseActions.style.display='none';
 
   if (view === 'fases') {
     macroWrap.style.display=''; macroTb.style.display='';
     btnMs.style.display = canAccessConfig(userProfile) ? '' : 'none';
     fabFases.classList.add('active');
     renderFases();
-  } else if (view === 'tasks') {
-    // Gantt + burn-up empilhados na mesma tela (Sprint 2, item 6+8) — cada
-    // seção com seu próprio toolbar/filtros.
-    issuesWrap.style.display=''; issueTb.style.display='';
+  } else if (view === 'acompanhamento') {
+    // Tela de Acompanhamento: burn-up no topo + Gantt das sprints do
+    // milestone atual (por data) embaixo — pedido explícito do usuário,
+    // separado da view "Tasks" (que volta a ser só tasks cruas).
     burnupWrap.style.display=''; if (burnupTb) burnupTb.style.display='';
+    acompWrap.style.display='';
+    fabAcomp.classList.add('active');
+    renderBurnup();
+    renderAcompanhamentoGantt();
+  } else if (view === 'tasks') {
+    issuesWrap.style.display=''; issueTb.style.display='';
     btnMs.style.display = canAccessConfig(userProfile) ? '' : 'none';
     fabTasks.classList.add('active');
     render();
-    renderBurnup();
   } else if (view === 'kanban') {
     kanbanWrap.style.display='';
     fabKanban.classList.add('active');
@@ -951,10 +964,16 @@ window.switchView = function(view) {
 window.enterDrill = function(msId) {
   const ms = internalMilestones.find(m => m.id === msId);
   if (!ms) return;
+  // Lembra de onde viemos pro botão "Voltar" devolver pro lugar certo
+  // (em vez de sempre cair na lista de Fases).
+  if (currentView === 'fase') drillOrigin = { view: 'fase', faseId: currentFaseId };
+  else if (currentView === 'acompanhamento') drillOrigin = { view: 'acompanhamento', faseId: null };
+  else drillOrigin = { view: 'fases', faseId: null };
   currentView = 'drill'; drillMsId = msId; currentFaseId = null;
   document.getElementById('macroWrap').style.display='none';
   document.getElementById('kanbanWrap').style.display='none';
   document.getElementById('burnupWrap').style.display='none';
+  document.getElementById('acompanhamentoWrap').style.display='none';
   document.getElementById('issuesWrap').style.display='';
   document.getElementById('macroToolbar').style.display='none';
   document.getElementById('burnupToolbar').style.display='none';
@@ -973,14 +992,31 @@ window.enterDrill = function(msId) {
   }
   document.getElementById('btnMilestones').style.display='none';
   document.getElementById('fabFases').classList.remove('active');
+  document.getElementById('fabAcompanhamento').classList.remove('active');
   document.getElementById('fabTasks').classList.remove('active');
+  // Limpa a busca por título ao entrar numa Sprint — navegadores (Edge em
+  // particular) às vezes preenchem esse campo sozinhos com dados salvos
+  // (ex.: e-mail do usuário), escondendo todas as tasks sem nenhum aviso.
+  const searchEl = document.getElementById('filterSearch');
+  if (searchEl) searchEl.value = '';
   render();
   renderSprintHistory(ms);
 };
 
-/* Serve de "Voltar" tanto pro drill de Sprint quanto pro detalhe de Fase —
-   os dois voltam pra lista de Fases. */
-window.exitDrill = function() { switchView('fases'); };
+/* Serve de "Voltar" tanto pro drill de Sprint quanto pro detalhe de Fase.
+   O detalhe de Fase sempre volta pra lista de Fases; o drill de Sprint volta
+   pra onde o usuário estava antes (Acompanhamento ou o detalhe da Fase),
+   guardado em drillOrigin por enterDrill(). */
+window.exitDrill = function() {
+  if (currentView !== 'drill') { switchView('fases'); return; }
+  if (drillOrigin.view === 'fase' && drillOrigin.faseId && phases.find(p => p.id === drillOrigin.faseId)) {
+    enterFase(drillOrigin.faseId);
+  } else if (drillOrigin.view === 'acompanhamento') {
+    switchView('acompanhamento');
+  } else {
+    switchView('fases');
+  }
+};
 window.editDrillMilestone = function() {
   if (!drillMsId || !canEditMilestones(userProfile)) return;
   openMsFormModal(drillMsId);
@@ -1033,9 +1069,7 @@ function resetFilters() {
 function applyFilters() {
   let issues = [...allIssues];
   if (currentView === 'drill' && drillMsId !== null) {
-    const ms   = internalMilestones.find(m => m.id === drillMsId);
-    const iids = new Set((ms?.issueIids || []).map(Number));
-    issues = issues.filter(i => iids.has(Number(i.iid)));
+    issues = issues.filter(i => i.internalMilestoneId === drillMsId);
   }
   const from     = document.getElementById('filterFrom').value;
   const to       = document.getElementById('filterTo').value;
@@ -1284,8 +1318,8 @@ function renderRows(issues) {
     const sClass    = STATUS_CLASS[status]||'sb-w';
     const isOverdue = issue.end && issue.end < todayStr && status !== 'Concluída';
     const barHTML   = buildBarHTML(issue.start, issue.end, status, pct, timeline, isOverdue);
-    // Show which internal milestone this issue belongs to
-    const linkedMs  = internalMilestones.find(m => (m.issueIids||[]).map(Number).includes(Number(issue.iid)));
+    // Show which Sprint this task belongs to
+    const linkedMs  = internalMilestones.find(m => m.id === issue.internalMilestoneId);
     const msBadgeHtml = linkedMs
       ? `<span class="issue-ms-tag" style="background:${linkedMs.color||'var(--blue)'}20;color:${linkedMs.color||'var(--blue)'};">${esc(linkedMs.name)}</span>`
       : '';
@@ -1348,12 +1382,7 @@ function getCurrentSprintMilestone() {
 
 function getExternalIssues(ms) {
   const activeStatuses = new Set(['Andamento', 'Pausada', 'Aguardando', 'Não iniciada']);
-  let issues = allIssues;
-
-  if (ms?.issueIids?.length) {
-    const iids = new Set(ms.issueIids.map(Number));
-    issues = issues.filter(issue => iids.has(Number(issue.iid)));
-  }
+  let issues = ms ? getIssuesForMilestone(ms) : allIssues;
 
   return issues
     .filter(issue => issue.state !== 'closed')
@@ -1373,14 +1402,7 @@ function getExternalMilestones() {
 }
 
 function getExternalMilestoneIssues(ms) {
-  const iids = new Set((ms.issueIids || []).map(Number));
-  const liveIssues = allIssues
-    .filter(issue => iids.has(Number(issue.iid)));
-  const foundIids = new Set(liveIssues.map(issue => Number(issue.iid)));
-  const snapshotIssues = (ms.issueSnapshots || [])
-    .filter(issue => iids.has(Number(issue.iid)) && !foundIids.has(Number(issue.iid)));
-
-  return [...liveIssues, ...snapshotIssues]
+  return getIssuesForMilestone(ms)
     .sort((a,b) =>
       (a.end || '9999-12-31').localeCompare(b.end || '9999-12-31') ||
       (a.start || '9999-12-31').localeCompare(b.start || '9999-12-31')
@@ -1582,7 +1604,7 @@ function buildSprintRowHTML(ms) {
     <td style="width:32px"><span class="ms-color-dot" style="background:${color}"></span></td>
     <td>
       <span class="ms-name">${esc(ms.name)}</span>
-      <span class="ms-issue-count">${ms.issueIids?.length||0} tasks</span>
+      <span class="ms-issue-count">${getIssuesForMilestone(ms).length} tasks</span>
     </td>
     <td class="date-cell">${fmtBR(ms.start)}</td>
     <td class="date-cell ${isOverdue?'overdue':''}">${fmtBR(ms.end)}</td>
@@ -1603,6 +1625,62 @@ function buildSprintRowHTML(ms) {
     </td>
     <td class="bar-cell-td"><div class="bar-outer">${barHTML}</div></td>
   </tr>`;
+}
+
+/* ─── ACOMPANHAMENTO: burn-up + Gantt das Sprints do Milestone atual ────── */
+/* "Atual" = o Milestone cuja janela de datas contém hoje; se nenhum estiver
+   ativo agora, o próximo que vai começar; se não houver nenhum no futuro,
+   o último que já passou. Mesmo critério já usado pra Sprint na visão
+   externa (getCurrentSprintMilestone), só que um nível acima. */
+function getCurrentPeriod() {
+  const todayStr = fmt(TODAY);
+  const active = periods.filter(p => p.start && p.end && p.start <= todayStr && p.end >= todayStr)
+    .sort((a,b) => (a.end||'').localeCompare(b.end||''));
+  if (active.length) return active[0];
+  const future = periods.filter(p => p.end && p.end >= todayStr)
+    .sort((a,b) => (a.start||'').localeCompare(b.start||''));
+  if (future.length) return future[0];
+  return [...periods].sort((a,b) => (b.end||'').localeCompare(a.end||''))[0] || null;
+}
+
+let acompPeriodId = null;
+function populateAcompPeriodSelect() {
+  const sel = document.getElementById('acompPeriodSelect');
+  if (!sel) return;
+  sel.innerHTML = periods.length ? periods.map(p => {
+    const faseName = phases.find(f => f.id === p.phaseId)?.name || '—';
+    return `<option value="${escAttr(p.id)}" ${p.id===acompPeriodId?'selected':''}>${esc(faseName)} — ${esc(p.name)}</option>`;
+  }).join('') : '<option value="">(nenhum milestone cadastrado)</option>';
+}
+window.onAcompPeriodChange = function() {
+  acompPeriodId = document.getElementById('acompPeriodSelect').value || null;
+  renderAcompanhamentoGantt();
+};
+function renderAcompanhamentoGantt() {
+  if (!acompPeriodId || !periods.find(p => p.id === acompPeriodId)) {
+    acompPeriodId = getCurrentPeriod()?.id || null;
+  }
+  populateAcompPeriodSelect();
+  const period = periods.find(p => p.id === acompPeriodId);
+  const body    = document.getElementById('acompBody');
+  const countEl = document.getElementById('acompCount');
+  if (!period) {
+    body.innerHTML = '<tr><td colspan="7" class="no-data">Nenhum milestone cadastrado ainda. Clique em 🎯 Milestones.</td></tr>';
+    if (countEl) countEl.textContent = '';
+    return;
+  }
+  const sprints = internalMilestones.filter(m => m.periodId === period.id)
+    .sort((a,b) => (a.start||'').localeCompare(b.start||''));
+  if (countEl) countEl.textContent = `${sprints.length} sprint(s)`;
+  const dates = sprints.flatMap(s => [s.start, s.end]).filter(Boolean);
+  const from = dates.length ? dates.reduce((a,b)=>a<b?a:b) : (period.start || fmt(TODAY));
+  const to   = dates.length ? dates.reduce((a,b)=>a>b?a:b) : (period.end   || fmt(TODAY));
+  document.getElementById('acompFrom').value = from;
+  document.getElementById('acompTo').value   = to;
+  buildTimeline('acompFrom','acompTo','acompTlHeader');
+  body.innerHTML = sprints.length
+    ? sprints.map(buildSprintRowHTML).join('')
+    : '<tr><td colspan="7" class="no-data">Nenhuma sprint neste milestone ainda.</td></tr>';
 }
 
 /* ─── NÍVEL 1: lista de Fases ─────────────────────────────────────────────── */
@@ -1662,6 +1740,7 @@ function renderFaseDetail() {
         <strong>${esc(period.name)}</strong>
         <span class="ms-issue-count">${fmtBR(period.start)} → ${fmtBR(period.end)} · ${sprints.length} sprint(s)</span>
         <button class="btn" style="margin-left:8px" onclick="event.stopPropagation();openPeriodFormModal('${period.id}')">✎ Editar</button>
+        <button class="btn btn-new-ms" style="margin-left:4px" onclick="event.stopPropagation();openMsFormModal(null,'${period.id}')">＋ Nova Sprint</button>
       </td>
     </tr>`;
     const sprintRows = sprints.length
@@ -1697,12 +1776,19 @@ window.enterFase = function(faseId) {
   document.getElementById('fabTasks').classList.remove('active');
   document.getElementById('fabKanban').classList.remove('active');
   document.getElementById('sprintHistory').style.display = 'none';
+  const faseActions = document.getElementById('faseDetailActions');
+  if (faseActions) faseActions.style.display = allowed ? '' : 'none';
   renderFaseDetail();
 };
 
+/* Fonte única da verdade pro vínculo task↔sprint: task.internalMilestoneId.
+   (ms.issueIids era um array antigo, da época do GitLab, que só era
+   atualizado pelo checklist "Issues vinculadas" do formulário de Sprint —
+   ficava desincronizado sempre que a task era vinculada pelo lado dela
+   mesma (formulário de task) ou pelo import do backlog, mostrando "0
+   tasks" mesmo com tasks de verdade vinculadas.) */
 function getIssuesForMilestone(ms) {
-  const iids = new Set((ms.issueIids || []).map(Number));
-  return allIssues.filter(issue => iids.has(Number(issue.iid)));
+  return allIssues.filter(issue => issue.internalMilestoneId === ms.id);
 }
 
 function getCompletedIssuesForMilestone(ms) {
@@ -1780,11 +1866,10 @@ function renderSprintHistory(ms) {
 */
 function getMsProgress(ms) {
   let autoProgress = 0;
-  const hasLinkedIssues = !!(ms.issueIids?.length && allIssues.length);
+  const linked = getIssuesForMilestone(ms);
+  const hasLinkedIssues = linked.length > 0;
   if (hasLinkedIssues) {
-    const linked = allIssues.filter(i => ms.issueIids.map(Number).includes(Number(i.iid)));
-    if (linked.length)
-      autoProgress = Math.round(linked.reduce((s,i) => s+(i.pct||0), 0) / linked.length);
+    autoProgress = Math.round(linked.reduce((s,i) => s+(i.pct||0), 0) / linked.length);
   }
   const savedManual   = ms.manualProgressPct ?? null;
   const manualOverride = hasLinkedIssues ? null : savedManual;
@@ -1867,7 +1952,7 @@ window.startDragTouch = function(e, taskId) {
 window.startMsDrag = function(e, msId) {
   e.preventDefault();
   const ms = internalMilestones.find(m=>m.id===msId);
-  if (ms?.issueIids?.length) {
+  if (ms && getIssuesForMilestone(ms).length) {
     // Progresso é automático (vem das tasks) — arrasto manual desabilitado.
     flashAutoProgressHint(msId);
     return;
@@ -1896,7 +1981,7 @@ window.startMsDrag = function(e, msId) {
 };
 window.startMsDragTouch = function(e, msId) {
   const ms = internalMilestones.find(m=>m.id===msId);
-  if (ms?.issueIids?.length) {
+  if (ms && getIssuesForMilestone(ms).length) {
     flashAutoProgressHint(msId);
     return;
   }
@@ -1945,7 +2030,7 @@ function populateMsPeriodSelect(selectedPeriodId) {
     return `<option value="${escAttr(p.id)}" ${p.id===selectedPeriodId?'selected':''}>${esc(phaseName)} — ${esc(p.name)}</option>`;
   }).join('');
 }
-window.openMsFormModal = function(id) {
+window.openMsFormModal = function(id, defaultPeriodId) {
   if (!canEditMilestones(userProfile)) return;
   clearMsSaveFeedback();
   if (id) {
@@ -1962,7 +2047,7 @@ window.openMsFormModal = function(id) {
     document.getElementById('msFormTitle').textContent='Editar Sprint';
   } else {
     editingMsId=null; clearMsForm();
-    populateMsPeriodSelect('');
+    populateMsPeriodSelect(defaultPeriodId || '');
     document.getElementById('msFormTitle').textContent='Nova Sprint';
   }
   renderMsColorPalette();
@@ -2033,7 +2118,7 @@ function renderMsList() {
       <span class="ms-list-dot" style="background:${ms.color||'#2e6fcc'}"></span>
       <div class="ms-list-info">
         <span class="ms-list-name">${esc(ms.name)}</span>
-        <span class="ms-list-meta">${fmtBR(ms.start)} → ${fmtBR(ms.end)} · ${ms.issueIids?.length||0} tasks · <b>${ms.status}</b></span>
+        <span class="ms-list-meta">${fmtBR(ms.start)} → ${fmtBR(ms.end)} · ${getIssuesForMilestone(ms).length} tasks · <b>${ms.status}</b></span>
       </div>
       <div class="ms-list-actions">
         <button class="btn" onclick="editMilestone('${ms.id}')">✎ Editar</button>
@@ -2468,7 +2553,6 @@ window.savePhase = function() {
   closePhaseFormModal();
   renderPhasesList();
   if (currentView==='fases' || currentView==='fase') refreshMacroArea();
-  if (currentView==='fase') renderFaseDetail();
 };
 window.deletePhase = function(id) {
   if (!confirm('Remover esta fase? Milestones vinculados a ela ficam sem fase.')) return;
@@ -2493,21 +2577,25 @@ window.closePeriodsModal = function() {
 function renderPeriodsList() {
   const list = document.getElementById('periodsList');
   if (!list) return;
-  list.innerHTML = periods.length ? periods.map((p) => {
-    const phaseName = phases.find(ph=>ph.id===p.phaseId)?.name || '(sem fase)';
-    return `
-    <div class="ms-list-item">
-      <span class="ms-list-dot" style="background:${esc(p.color||'var(--blue)')}"></span>
-      <div class="ms-list-info">
-        <span class="ms-list-name">${esc(p.name)}</span>
-        <span class="ms-list-meta">${esc(phaseName)} · ${fmtBR(p.start)} → ${fmtBR(p.end)}</span>
-      </div>
-      <div class="ms-list-actions">
-        <button class="btn" onclick="openPeriodFormModal('${escAttr(p.id)}')">✎ Editar</button>
-        <button class="btn btn-danger" onclick="deletePeriod('${escAttr(p.id)}')">✕</button>
-      </div>
-    </div>`;
-  }).join('') : '<p class="modal-empty">Nenhum milestone cadastrado ainda.</p>';
+  if (!periods.length) { list.innerHTML = '<p class="modal-empty">Nenhum milestone cadastrado ainda.</p>'; return; }
+  const phaseGroups = phases.length ? phases : [{ id: null, name: '(sem fase)' }];
+  list.innerHTML = phaseGroups.map(fase => {
+    const periodsOfFase = periods.filter(p => p.phaseId === fase.id);
+    if (!periodsOfFase.length) return '';
+    const rows = periodsOfFase.map(p => `
+      <div class="ms-list-item" style="margin-left:18px">
+        <span class="ms-list-dot" style="background:${esc(p.color||'var(--blue)')}"></span>
+        <div class="ms-list-info">
+          <span class="ms-list-name">${esc(p.name)}</span>
+          <span class="ms-list-meta">${fmtBR(p.start)} → ${fmtBR(p.end)}</span>
+        </div>
+        <div class="ms-list-actions">
+          <button class="btn" onclick="openPeriodFormModal('${escAttr(p.id)}')">✎ Editar</button>
+          <button class="btn btn-danger" onclick="deletePeriod('${escAttr(p.id)}')">✕</button>
+        </div>
+      </div>`).join('');
+    return `<div class="modal-cfg-section-title" style="margin-top:10px">📂 ${esc(fase.name)}</div>${rows}`;
+  }).join('') || '<p class="modal-empty">Nenhum milestone cadastrado ainda.</p>';
 }
 let editingPeriodId = null;
 function populatePeriodPhaseSelect(selectedId) {
@@ -2515,7 +2603,7 @@ function populatePeriodPhaseSelect(selectedId) {
     `<option value="${escAttr(ph.id)}" ${ph.id===selectedId?'selected':''}>${esc(ph.name)}</option>`
   ).join('') || '<option value="">(cadastre uma fase primeiro)</option>';
 }
-window.openPeriodFormModal = function(id) {
+window.openPeriodFormModal = function(id, defaultPhaseId) {
   if (id) {
     const p = periods.find(x=>x.id===id); if (!p) return;
     editingPeriodId = id;
@@ -2531,7 +2619,7 @@ window.openPeriodFormModal = function(id) {
     document.getElementById('periodStart').value = '';
     document.getElementById('periodEnd').value = '';
     selectPeriodColor();
-    populatePeriodPhaseSelect(phases[0]?.id || '');
+    populatePeriodPhaseSelect(defaultPhaseId || phases[0]?.id || '');
     document.getElementById('periodFormTitle').textContent = 'Novo Milestone';
   }
   renderPeriodColorPalette();
@@ -2573,7 +2661,6 @@ window.savePeriod = function() {
   closePeriodFormModal();
   renderPeriodsList();
   if (currentView==='fases' || currentView==='fase') refreshMacroArea();
-  if (currentView==='fase') renderFaseDetail();
 };
 window.deletePeriod = function(id) {
   if (!confirm('Remover este milestone? Sprints vinculados a ele ficam sem milestone.')) return;
@@ -2583,7 +2670,6 @@ window.deletePeriod = function(id) {
   saveToCentralData();
   renderPeriodsList();
   if (currentView==='fases' || currentView==='fase') refreshMacroArea();
-  if (currentView==='fase') renderFaseDetail();
 };
 
 /* ─── MODAL: PROJETOS ARQUIVADOS (admin) ─────────────────────────────────── */
@@ -2897,10 +2983,11 @@ function renderBurnup() {
   if (!canvas || typeof Chart === 'undefined') return;
   setupBurnupPan();
   const fromEl = document.getElementById('burnupFrom'), toEl = document.getElementById('burnupTo');
+  // Padrão: últimos 3 meses (não o período da milestone atual, nem o histórico
+  // inteiro) — pedido explícito do usuário.
   if (fromEl && !fromEl.value) {
-    const dates = allIssues.map(t => tsToDate(t.createdAt)).filter(Boolean);
-    const minD = dates.length ? new Date(Math.min(...dates)) : new Date();
-    fromEl.value = fmt(minD);
+    const from3m = new Date(TODAY); from3m.setMonth(from3m.getMonth() - 3);
+    fromEl.value = fmt(from3m);
   }
   if (toEl && !toEl.value) toEl.value = fmt(TODAY);
   const from = fromEl?.value || fmt(TODAY);
@@ -2991,9 +3078,7 @@ window.closeBurnupDayDetail = function() {
   if (panel) panel.style.display = 'none';
 };
 window.resetBurnupFilters = function() {
-  document.getElementById('burnupFrom').value = '';
-  document.getElementById('burnupTo').value = '';
-  renderBurnup();
+  setBurnupRange(3);
 };
 /* Intervalos rápidos — 1/3/6/12 meses pra trás a partir de hoje. */
 window.setBurnupRange = function(months) {
@@ -3086,20 +3171,22 @@ window.runBacklogImport = async function() {
     // 2) Garante 1 Milestone "importado" por Fase, e 1 Sprint vinculado a ele
     //    (sem isso as tasks importadas não apareceriam na visão Macro)
     const sprintIdByFase = {};
+    const PERIOD_IMPORT_NAME = 'Período inicial';
+    const SPRINT_IMPORT_NAME = 'Backlog importado';
     faseNames.forEach(name => {
       const phase = phases.find(p => p.name === name);
-      let period = periods.find(p => p.phaseId === phase.id && p.name === `${name} — Importado`);
+      let period = periods.find(p => p.phaseId === phase.id && p.name === PERIOD_IMPORT_NAME);
       if (!period) {
-        period = { id: 'period_'+Date.now()+'_'+Math.random().toString(36).slice(2,7), name: `${name} — Importado`, color: phase.color, start: null, end: null, phaseId: phase.id };
+        period = { id: 'period_'+Date.now()+'_'+Math.random().toString(36).slice(2,7), name: PERIOD_IMPORT_NAME, color: phase.color, start: null, end: null, phaseId: phase.id };
         periods.push(period);
       }
-      let sprint = internalMilestones.find(m => m.periodId === period.id && m.name === `${name} — Importado`);
+      let sprint = internalMilestones.find(m => m.periodId === period.id && m.name === SPRINT_IMPORT_NAME);
       if (!sprint) {
         const rowsInFase = BACKLOG_IMPORT_DATA.filter(r => r.fase === name);
         const dates = rowsInFase.map(r => r.inc).filter(Boolean).sort();
         sprint = {
           id: `ms_${Date.now()}_${Math.random().toString(36).slice(2,7)}`,
-          name: `${name} — Importado`, color: phase.color, periodId: period.id,
+          name: SPRINT_IMPORT_NAME, color: phase.color, periodId: period.id,
           start: dates[0] || fmt(TODAY), end: dates[dates.length-1] || fmt(TODAY),
           status: 'Andamento', history: '', issueIids: [],
         };
@@ -3333,7 +3420,7 @@ async function inicializarApp() {
     updateProjectBadge();
     subscribeTasks();
 
-    switchView('fases');
+    switchView('acompanhamento');
     setupFilterListeners();
   });
 }

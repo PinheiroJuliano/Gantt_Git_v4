@@ -164,6 +164,9 @@
 
     <!-- FASES VIEW -->
     <div class="wrap" id="macroWrap" style="display:none">
+        <div id="faseDetailActions" style="display:none;padding:10px 20px 0">
+            <button class="btn btn-new-ms" onclick="openPeriodFormModal(null, currentFaseId)">＋ Nova Milestone</button>
+        </div>
         <table>
             <thead>
                 <tr>
@@ -250,6 +253,41 @@
             </div>
             <div class="history-list" id="burnupDetailList"></div>
         </section>
+    </div>
+
+    <!-- ACOMPANHAMENTO: Gantt das Sprints do Milestone atual (abaixo do burn-up) -->
+    <div class="wrap" id="acompanhamentoWrap" style="display:none">
+        <div class="config-bar" style="border-top:1px solid var(--border)">
+            <label class="toolbar-label">Milestone</label>
+            <select id="acompPeriodSelect" onchange="onAcompPeriodChange()"></select>
+            <input type="hidden" id="acompFrom" />
+            <input type="hidden" id="acompTo" />
+            <span id="acompCount" style="margin-left:auto;font-size:10px;color:var(--text3)"></span>
+        </div>
+        <table>
+            <thead>
+                <tr>
+                    <th style="width:32px"></th>
+                    <th style="min-width:280px">Sprint</th>
+                    <th style="width:72px">Início</th>
+                    <th style="width:72px">Fim</th>
+                    <th style="width:100px">Status</th>
+                    <th style="width:106px" class="progress-col">
+                        Progresso <span
+                            style="font-weight:400;opacity:.6;text-transform:none;letter-spacing:0">(arraste)</span>
+                    </th>
+                    <th class="bar-th">
+                        <div id="acompTlHeader" class="tl-header"></div>
+                        Linha do Tempo
+                    </th>
+                </tr>
+            </thead>
+            <tbody id="acompBody">
+                <tr>
+                    <td colspan="7" class="no-data">Nenhum milestone cadastrado ainda.</td>
+                </tr>
+            </tbody>
+        </table>
     </div>
 
     <!-- =============================================
@@ -596,8 +634,9 @@
 
     <!-- VIEW SWITCHER (FAB) -->
     <div class="view-fab" id="viewFab">
-        <button class="fab-btn active" id="fabFases" onclick="switchView('fases')" title="Fases do projeto">Fases</button>
-        <button class="fab-btn" id="fabTasks" onclick="switchView('tasks')" title="Tasks (Gantt + burn-up)">Tasks</button>
+        <button class="fab-btn" id="fabFases" onclick="switchView('fases')" title="Fases do projeto">Fases</button>
+        <button class="fab-btn active" id="fabAcompanhamento" onclick="switchView('acompanhamento')" title="Acompanhamento: burn-up + Gantt do milestone atual">Acompanhamento</button>
+        <button class="fab-btn" id="fabTasks" onclick="switchView('tasks')" title="Tasks (lista + Kanban)">Tasks</button>
         <button class="fab-btn" id="fabKanban" onclick="switchView('kanban')" title="Kanban">Kanban</button>
     </div>
 
