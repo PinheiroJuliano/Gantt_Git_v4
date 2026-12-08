@@ -56,6 +56,7 @@
 
     <!-- TOOLBAR (tasks) -->
     <div class="config-bar" id="issueToolbar">
+        <button class="btn btn-new-ms" onclick="openTaskFormModal(null)">＋ Nova Task</button>
         <label class="toolbar-label">Filtros</label>
         <input type="date" id="filterFrom" title="Data inicial" />
         <input type="date" id="filterTo" title="Data final" />
@@ -235,6 +236,9 @@
 
     <!-- KANBAN VIEW -->
     <div class="wrap" id="kanbanWrap" style="display:none">
+        <div class="config-bar">
+            <button class="btn btn-new-ms" onclick="openTaskFormModal(null)">＋ Nova Task</button>
+        </div>
         <div class="kanban-board" id="kanbanBoard"></div>
     </div>
 
@@ -347,6 +351,10 @@
                         <option value="Concluída">Concluída</option>
                     </select>
                 </div>
+            </div>
+            <div class="form-row" id="msApplyEndDateRow" style="display:none">
+                <button type="button" class="btn" id="btnApplyMsEndDate" onclick="applyMsEndDateToTasks()">📅
+                    Aplicar esta data de fim a todas as tasks vinculadas</button>
             </div>
             <div class="form-group">
                 <label class="form-label">Milestone</label>
@@ -536,6 +544,11 @@
                 <label class="form-label">Descrição</label>
                 <textarea id="taskDescription" class="form-textarea" rows="3"></textarea>
             </div>
+            <div class="form-group">
+                <label class="form-label">Comentários</label>
+                <textarea id="taskComments" class="form-textarea" rows="3"
+                    placeholder="O que foi feito pra concluir, ou o que ainda está faltando…"></textarea>
+            </div>
             <div class="form-row">
                 <div class="form-group">
                     <label class="form-label">Início</label>
@@ -576,7 +589,14 @@
             </div>
             <div class="form-group">
                 <label class="form-label">Tags</label>
-                <div class="tag-picker" id="taskTagPicker"></div>
+                <div class="tag-dropdown" id="taskTagDropdown">
+                    <button type="button" class="tag-dropdown-btn" id="taskTagDropdownBtn"
+                        onclick="toggleTaskTagDropdown(event)">
+                        <span id="taskTagDropdownLabel">Selecionar tags…</span>
+                        <span class="tag-dropdown-caret">▾</span>
+                    </button>
+                    <div class="tag-dropdown-panel" id="taskTagPicker"></div>
+                </div>
             </div>
             <div class="form-actions">
                 <button class="btn btn-danger" id="btnDeleteTask" onclick="deleteTaskFromForm()" style="margin-right:auto">✕ Remover</button>

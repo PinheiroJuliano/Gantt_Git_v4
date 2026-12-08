@@ -785,7 +785,7 @@ async function createTask(data) {
   if (!db) return null;
   const col = getActiveProject()?.kanbanColumns?.find(c => c.id === data.columnId);
   const doc = {
-    title: data.title || '', description: data.description || '',
+    title: data.title || '', description: data.description || '', comments: data.comments || '',
     columnId: data.columnId, order: data.order ?? Date.now(),
     start: data.start || null, end: data.end || null,
     points: FIBONACCI_WEIGHTS.includes(Number(data.points)) ? Number(data.points) : FIBONACCI_WEIGHTS[0],
@@ -2045,10 +2045,14 @@ window.openMsFormModal = function(id, defaultPeriodId) {
     populateMsPeriodSelect(ms.periodId||'');
     selectedIssueIids = new Set((ms.issueIids||[]).map(Number));
     document.getElementById('msFormTitle').textContent='Editar Sprint';
+    const applyRow = document.getElementById('msApplyEndDateRow');
+    if (applyRow) applyRow.style.display = '';
   } else {
     editingMsId=null; clearMsForm();
     populateMsPeriodSelect(defaultPeriodId || '');
     document.getElementById('msFormTitle').textContent='Nova Sprint';
+    const applyRow = document.getElementById('msApplyEndDateRow');
+    if (applyRow) applyRow.style.display = 'none';
   }
   renderMsColorPalette();
   populateIssuePicker(); updatePickerCount();
@@ -2187,6 +2191,33 @@ window.saveMilestone = async function() {
       saveBtn.disabled = false;
       saveBtn.textContent = 'Salvar milestone';
     }
+  }
+};
+
+/* Sobrescreve a data de fim de TODAS as tasks vinculadas a esta Sprint (via
+   internalMilestoneId — fonte única da verdade, não o checklist legado) com
+   a data de fim atual do formulário. Ação explícita e destrutiva (confirm),
+   só disponível editando uma Sprint já salva. */
+window.applyMsEndDateToTasks = async function() {
+  if (!editingMsId) return;
+  const end = document.getElementById('msEnd').value;
+  if (!end) { alert('Informe a data de fim antes de aplicar.'); return; }
+  const ms = internalMilestones.find(m => m.id === editingMsId);
+  if (!ms) return;
+  const tasks = getIssuesForMilestone(ms);
+  if (!tasks.length) { alert('Nenhuma task vinculada a esta sprint ainda.'); return; }
+  if (!confirm(`Isso vai sobrescrever a data de fim de ${tasks.length} task(s) vinculada(s) a esta sprint para ${fmtBR(end)}. Continuar?`)) return;
+  const btn = document.getElementById('btnApplyMsEndDate');
+  const original = btn ? btn.textContent : '';
+  try {
+    if (btn) { btn.disabled = true; btn.textContent = 'Aplicando...'; }
+    await Promise.all(tasks.map(t => updateTask(t.id, { end })));
+    showMsSaveFeedback(`Data de fim aplicada a ${tasks.length} task(s).`);
+  } catch(e) {
+    console.error('Erro ao aplicar data de fim às tasks:', e);
+    showMsSaveFeedback('Erro ao aplicar data de fim.', 'err');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = original; }
   }
 };
 
@@ -2753,6 +2784,7 @@ function renderKanban() {
           <span class="kanban-badge" style="background:${IMPACT_COLORS[t.impact]||'var(--gray)'}20;color:${IMPACT_COLORS[t.impact]||'var(--gray)'}">Impacto ${esc(t.impact||'Médio')}</span>
           ${t.points ? `<span class="kanban-card-pts">${t.points} pt</span>` : ''}
           ${t.end ? `<span class="kanban-card-date">${fmtBR(t.end)}</span>` : ''}
+          ${t.comments ? `<span class="kanban-card-comment" title="${escAttr(t.comments)}">💬</span>` : ''}
         </div>
         <div class="prog-track kanban-card-prog">
           <div class="prog-fill" style="width:${t.pct||0}%;background:${STATUS_COLORS[t.status]||'var(--gray)'}"></div>
@@ -2825,11 +2857,29 @@ function renderTaskTagPicker() {
       <input type="checkbox" value="${escAttr(t.id)}" ${_selectedTaskTagIds.has(t.id)?'checked':''} onchange="toggleTaskTag('${escAttr(t.id)}',this)">
       ${esc(t.name)}
     </label>`).join('') : '<p class="picker-empty">Nenhuma tag cadastrada — veja "🏷 Tags" em Configurações.</p>';
+  updateTaskTagDropdownLabel(tags);
+}
+function updateTaskTagDropdownLabel(tags) {
+  const label = document.getElementById('taskTagDropdownLabel');
+  if (!label) return;
+  const selected = tags.filter(t => _selectedTaskTagIds.has(t.id));
+  label.textContent = selected.length ? selected.map(t => t.name).join(', ') : 'Selecionar tags…';
 }
 window.toggleTaskTag = function(tagId, checkbox) {
   if (checkbox.checked) _selectedTaskTagIds.add(tagId); else _selectedTaskTagIds.delete(tagId);
   checkbox.closest('.tag-pick-chip')?.classList.toggle('checked', checkbox.checked);
+  updateTaskTagDropdownLabel(getActiveProject()?.tags || []);
 };
+window.toggleTaskTagDropdown = function(e) {
+  if (e) e.stopPropagation();
+  document.getElementById('taskTagPicker')?.classList.toggle('open');
+};
+// Fecha o dropdown de tags ao clicar fora
+document.addEventListener('click', (e) => {
+  const wrap  = document.getElementById('taskTagDropdown');
+  const panel = document.getElementById('taskTagPicker');
+  if (panel && wrap && !wrap.contains(e.target)) panel.classList.remove('open');
+});
 window.openTaskFormModal = function(taskId, defaultColumnId) {
   _editingTaskId = taskId || null;
   const cols = getProjectColumns();
@@ -2840,6 +2890,7 @@ window.openTaskFormModal = function(taskId, defaultColumnId) {
     document.getElementById('taskFormTitle').textContent = 'Editar Task';
     document.getElementById('taskTitle').value = t.title || '';
     document.getElementById('taskDescription').value = t.description || '';
+    document.getElementById('taskComments').value = t.comments || '';
     document.getElementById('taskStart').value = t.start || '';
     document.getElementById('taskEnd').value = t.end || '';
     document.getElementById('taskPoints').value = t.points || FIBONACCI_WEIGHTS[0];
@@ -2852,8 +2903,11 @@ window.openTaskFormModal = function(taskId, defaultColumnId) {
     document.getElementById('btnDeleteTask').style.display = '';
   } else {
     document.getElementById('taskFormTitle').textContent = 'Nova Task';
-    document.getElementById('taskTitle').value = '';
+    // Pré-preenche o título com o sequencial (#iid) já reservado pra essa
+    // task, pra não precisar ir conferir qual é o próximo número.
+    document.getElementById('taskTitle').value = `#${nextTaskSeq()} - `;
     document.getElementById('taskDescription').value = '';
+    document.getElementById('taskComments').value = '';
     document.getElementById('taskStart').value = '';
     document.getElementById('taskEnd').value = '';
     document.getElementById('taskPoints').value = FIBONACCI_WEIGHTS[0];
@@ -2866,12 +2920,19 @@ window.openTaskFormModal = function(taskId, defaultColumnId) {
     document.getElementById('btnDeleteTask').style.display = 'none';
   }
   renderTaskTagPicker();
+  document.getElementById('taskTagPicker')?.classList.remove('open');
   document.getElementById('taskFormModal').style.display = '';
   document.getElementById('taskFormModalBackdrop').style.display = '';
+  if (!taskId) {
+    const titleEl = document.getElementById('taskTitle');
+    titleEl.focus();
+    titleEl.setSelectionRange(titleEl.value.length, titleEl.value.length);
+  }
 };
 window.closeTaskFormModal = function() {
   document.getElementById('taskFormModal').style.display = 'none';
   document.getElementById('taskFormModalBackdrop').style.display = 'none';
+  document.getElementById('taskTagPicker')?.classList.remove('open');
   _editingTaskId = null;
 };
 window.saveTask = async function() {
@@ -2881,6 +2942,7 @@ window.saveTask = async function() {
   const data = {
     title,
     description: document.getElementById('taskDescription').value.trim(),
+    comments: document.getElementById('taskComments').value.trim(),
     start: document.getElementById('taskStart').value || null,
     end: document.getElementById('taskEnd').value || null,
     points: Number(document.getElementById('taskPoints').value) || FIBONACCI_WEIGHTS[0],
