@@ -1791,6 +1791,13 @@ function getIssuesForMilestone(ms) {
   return allIssues.filter(issue => issue.internalMilestoneId === ms.id);
 }
 
+/* Todas as tasks de um Milestone (period) — soma das tasks de todas as
+   Sprints vinculadas a ele. Usado no hover do burn-up. */
+function getTasksForPeriod(period) {
+  const sprintIds = new Set(internalMilestones.filter(m => m.periodId === period.id).map(m => m.id));
+  return allIssues.filter(t => sprintIds.has(t.internalMilestoneId));
+}
+
 function getCompletedIssuesForMilestone(ms) {
   return getIssuesForMilestone(ms)
     .filter(issue => issue.status === 'Concluída')
@@ -3007,6 +3014,82 @@ function computeBurnupSeries(tasks, from, to) {
   return points;
 }
 
+/* ─── Identificação de Milestones no burn-up (layer colorida + hover) ───── */
+function hexToRgba(hex, alpha) {
+  const m = /^#([0-9a-f]{6})$/i.exec(hex || '');
+  if (!m) return `rgba(46,111,204,${alpha})`;
+  const n = parseInt(m[1], 16);
+  return `rgba(${(n>>16)&255},${(n>>8)&255},${n&255},${alpha})`;
+}
+function pixelForIdx(chartArea, idx, maxIdx) {
+  if (!maxIdx || maxIdx <= 0) return chartArea.left;
+  return chartArea.left + (idx / maxIdx) * (chartArea.right - chartArea.left);
+}
+const MS_BAND_RIBBON_H = 8; // altura (px) da faixa sólida no topo do chart, área de hover
+const milestoneBandsPlugin = {
+  id: 'milestoneBands',
+  beforeDraw(chart) {
+    const cfg = chart.options.plugins?.milestoneBands;
+    if (!cfg?.bands?.length) return;
+    const { chartArea, ctx } = chart;
+    ctx.save();
+    cfg.bands.forEach(b => {
+      const x0 = pixelForIdx(chartArea, b.idxStart, cfg.maxIdx);
+      const x1 = pixelForIdx(chartArea, b.idxEnd, cfg.maxIdx);
+      ctx.fillStyle = hexToRgba(b.period.color, 0.12);
+      ctx.fillRect(x0, chartArea.top, Math.max(1, x1 - x0), chartArea.bottom - chartArea.top);
+    });
+    ctx.restore();
+  },
+  afterDraw(chart) {
+    const cfg = chart.options.plugins?.milestoneBands;
+    if (!cfg?.bands?.length) return;
+    const { chartArea, ctx } = chart;
+    ctx.save();
+    cfg.bands.forEach(b => {
+      const x0 = pixelForIdx(chartArea, b.idxStart, cfg.maxIdx);
+      const x1 = pixelForIdx(chartArea, b.idxEnd, cfg.maxIdx);
+      ctx.fillStyle = b.period.color || '#2e6fcc';
+      ctx.fillRect(x0, chartArea.top - MS_BAND_RIBBON_H, Math.max(1, x1 - x0), MS_BAND_RIBBON_H);
+    });
+    ctx.restore();
+  },
+};
+function hideBurnupMsTooltip() {
+  const el = document.getElementById('burnupMsTooltip');
+  if (el) el.style.display = 'none';
+}
+function showBurnupMsTooltip(period, x, y) {
+  const el = document.getElementById('burnupMsTooltip');
+  const wrap = document.getElementById('burnupCanvas')?.parentElement;
+  if (!el || !wrap) return;
+  const tasks = getTasksForPeriod(period)
+    .slice().sort((a,b) => (Number(b.points)||0) - (Number(a.points)||0))
+    .slice(0, 5);
+  const taskRows = tasks.length
+    ? tasks.map(t => `<div class="burnup-ms-tooltip-task">
+         <span class="burnup-ms-tooltip-task-title">#${t.iid} ${esc(t.title)}</span>
+         <span class="burnup-ms-tooltip-task-pts">${t.points||0} pt</span>
+       </div>`).join('')
+    : '<p class="burnup-ms-tooltip-empty">Nenhuma task vinculada ainda.</p>';
+  el.innerHTML = `
+    <div class="burnup-ms-tooltip-title">
+      <span class="burnup-ms-tooltip-dot" style="background:${esc(period.color||'var(--blue)')}"></span>
+      ${esc(period.name)}
+    </div>
+    <div class="burnup-ms-tooltip-dates">${fmtBR(period.start)} → ${fmtBR(period.end)}</div>
+    ${taskRows}`;
+  const wrapRect = wrap.getBoundingClientRect();
+  let left = x - wrapRect.left + 10;
+  let top  = y - wrapRect.top + 10;
+  el.style.display = '';
+  // Evita vazar pra fora do container à direita/embaixo
+  if (left + el.offsetWidth > wrapRect.width)  left = x - wrapRect.left - el.offsetWidth - 10;
+  if (top + el.offsetHeight > wrapRect.height) top  = y - wrapRect.top - el.offsetHeight - 10;
+  el.style.left = Math.max(0, left) + 'px';
+  el.style.top  = Math.max(0, top) + 'px';
+}
+
 /* Navegação por arraste: arrastar o mouse sobre o canvas desloca a janela
    de datas visível em dias (sem depender de plugin externo de pan/zoom —
    o Chart.js sozinho já cobre o que precisamos). */
@@ -3016,6 +3099,23 @@ function setupBurnupPan() {
   if (!canvas || canvas.dataset.panBound) return;
   canvas.dataset.panBound = '1';
   canvas.style.cursor = 'grab';
+  canvas.addEventListener('mousemove', e => {
+    if (_burnupPanState || !burnupChartInstance) { hideBurnupMsTooltip(); return; }
+    const cfg = burnupChartInstance.options.plugins?.milestoneBands;
+    const { chartArea } = burnupChartInstance;
+    if (!cfg?.bands?.length || !chartArea) { hideBurnupMsTooltip(); return; }
+    const rect = canvas.getBoundingClientRect();
+    // chartArea já está em unidades de pixel CSS (Chart.js escala o ctx
+    // internamente pelo devicePixelRatio) — mesma unidade de getBoundingClientRect.
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    if (my < chartArea.top - MS_BAND_RIBBON_H || my > chartArea.top) { hideBurnupMsTooltip(); return; }
+    const idx = cfg.maxIdx > 0 ? ((mx - chartArea.left) / (chartArea.right - chartArea.left)) * cfg.maxIdx : 0;
+    const band = cfg.bands.find(b => idx >= b.idxStart - 0.001 && idx <= b.idxEnd + 0.001);
+    if (!band) { hideBurnupMsTooltip(); return; }
+    showBurnupMsTooltip(band.period, e.clientX, e.clientY);
+  });
+  canvas.addEventListener('mouseleave', hideBurnupMsTooltip);
   canvas.addEventListener('mousedown', e => {
     const fromEl = document.getElementById('burnupFrom'), toEl = document.getElementById('burnupTo');
     const from = parseD(fromEl.value), to = parseD(toEl.value);
@@ -3058,14 +3158,35 @@ function renderBurnup() {
   const labels = series.map(p => p.date.toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit'}));
   const scopeData = series.map(p => p.scope);
   const doneData  = series.map(p => p.done);
+
+  // Bandas de Milestone (layer colorida + ribbon de hover) — item pedido
+  // explicitamente pelo usuário: identificar visualmente qual Milestone
+  // cobre cada trecho do burn-up.
+  const maxIdx = series.length - 1;
+  const seriesT0 = series[0]?.date || parseD(from);
+  const dayStepMs = (series.length > 1 ? (series[1].date - series[0].date) : 86400000) || 86400000;
+  const rangeT1 = parseD(to);
+  const milestoneBands = maxIdx > 0 ? periods
+    .filter(p => p.start && p.end && parseD(p.end) >= seriesT0 && parseD(p.start) <= rangeT1)
+    .map(p => {
+      const clampStart = Math.max(parseD(p.start), seriesT0);
+      const clampEnd   = Math.min(parseD(p.end), rangeT1);
+      const idxStart = Math.max(0, (clampStart - seriesT0) / dayStepMs);
+      const idxEnd   = Math.min(maxIdx, (clampEnd - seriesT0) / dayStepMs);
+      return { period: p, idxStart, idxEnd };
+    })
+    .filter(b => b.idxEnd >= b.idxStart) : [];
+
   const cs = getComputedStyle(document.documentElement);
   const blue = cs.getPropertyValue('--blue').trim() || '#2e6fcc';
   const green = cs.getPropertyValue('--green').trim() || '#3a7d1e';
 
   const gridColor = cs.getPropertyValue('--border2').trim() || 'rgba(128,128,128,0.2)';
   if (burnupChartInstance) burnupChartInstance.destroy();
+  hideBurnupMsTooltip();
   burnupChartInstance = new Chart(canvas.getContext('2d'), {
     type: 'line',
+    plugins: [milestoneBandsPlugin],
     data: {
       labels,
       datasets: [
@@ -3075,11 +3196,13 @@ function renderBurnup() {
     },
     options: {
       responsive: true, maintainAspectRatio: false,
+      layout: { padding: { top: MS_BAND_RIBBON_H } },
       scales: {
         x: { grid: { display: true, color: gridColor } },
         y: { beginAtZero: true, grid: { display: true, color: gridColor } },
       },
       plugins: {
+        milestoneBands: { bands: milestoneBands, maxIdx },
         tooltip: {
           callbacks: {
             title: (items) => {
