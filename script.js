@@ -3232,6 +3232,84 @@ function renderBurnup() {
     countEl.textContent = `${totalDone}/${totalScope} pts concluídos`;
   }
 }
+/* ─── EXPORTAÇÃO (gráfico isolado em PNG, e relatório completo pra impressão/PDF) ─── */
+/* O canvas do Chart.js não tem fundo próprio (fica transparente, seguindo o
+   tema escuro da página) — desenha sobre um canvas novo com a cor de fundo
+   do tema antes de exportar, senão a imagem some no fundo branco de quem
+   for colar num doc/Slack. */
+function burnupCanvasWithBg() {
+  const canvas = document.getElementById('burnupCanvas');
+  if (!canvas || !burnupChartInstance) return null;
+  const cs = getComputedStyle(document.documentElement);
+  const bg = cs.getPropertyValue('--bg2').trim() || '#ffffff';
+  const out = document.createElement('canvas');
+  out.width = canvas.width; out.height = canvas.height;
+  const ctx = out.getContext('2d');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, out.width, out.height);
+  ctx.drawImage(canvas, 0, 0);
+  return out;
+}
+function slugify(s) {
+  return String(s||'projeto').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'')
+    .replace(/[^a-z0-9]+/g,'-').replace(/(^-|-$)/g,'') || 'projeto';
+}
+window.exportBurnupChartImage = function() {
+  const out = burnupCanvasWithBg();
+  if (!out) { alert('Nenhum gráfico pra exportar ainda.'); return; }
+  const link = document.createElement('a');
+  link.download = `burnup-${slugify(getActiveProject()?.name)}-${fmt(TODAY)}.png`;
+  link.href = out.toDataURL('image/png');
+  link.click();
+};
+window.exportAcompanhamentoReport = function() {
+  const out = burnupCanvasWithBg();
+  if (!out) { alert('Nenhum gráfico pra exportar ainda.'); return; }
+  const proj = getActiveProject();
+  const fromEl = document.getElementById('burnupFrom'), toEl = document.getElementById('burnupTo');
+  const from = fromEl?.value || '', to = toEl?.value || '';
+  const completed = allIssues
+    .filter(t => t.status === 'Concluída' && t.completedAt)
+    .map(t => ({ task: t, date: tsToDate(t.completedAt) }))
+    .filter(t => t.date && (!from || fmt(t.date) >= from) && (!to || fmt(t.date) <= to))
+    .sort((a,b) => (Number(b.task.points)||0) - (Number(a.task.points)||0) || b.date - a.date)
+    .slice(0, 30);
+  const rows = completed.map(({task, date}) => {
+    const sprint = internalMilestones.find(m => m.id === task.internalMilestoneId);
+    return `<tr><td>#${task.iid}</td><td>${esc(task.title)}</td><td>${esc(sprint?.name || '—')}</td>` +
+      `<td style="text-align:center">${task.points||0}</td><td>${date.toLocaleDateString('pt-BR')}</td></tr>`;
+  }).join('') || '<tr><td colspan="5" style="text-align:center;color:#888">Nenhuma demanda concluída no período selecionado.</td></tr>';
+  const periodLabel = from && to ? `${fmtBR(from)} — ${fmtBR(to)}` : '';
+  const win = window.open('', '_blank');
+  if (!win) { alert('O navegador bloqueou a janela do relatório — libere pop-ups pra esse site.'); return; }
+  win.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Relatório — ${esc(proj?.name||'')}</title>
+<style>
+  body{font-family:Arial,Helvetica,sans-serif;color:#222;margin:32px}
+  h1{font-size:20px;margin-bottom:0}
+  .sub{color:#666;font-size:13px;margin-top:4px}
+  .summary{display:flex;gap:10px;margin:18px 0;flex-wrap:wrap}
+  .sum-card{border:1px solid #ddd;border-radius:6px;padding:8px 14px;font-size:12px;background:#fafafa}
+  .sum-card .val{font-size:16px;font-weight:700;display:block}
+  img.chart{width:100%;max-width:960px;border:1px solid #ddd;border-radius:6px;margin:12px 0}
+  table{width:100%;border-collapse:collapse;font-size:12px;margin-top:8px}
+  th,td{border-bottom:1px solid #e3e3e3;padding:6px 8px;text-align:left}
+  th{background:#f3f3f1}
+  h2{font-size:15px;margin-top:28px}
+  @media print { body{margin:12mm} }
+</style></head><body>
+<h1>${esc(proj?.name || 'Projeto')} — Relatório de Acompanhamento</h1>
+<p class="sub">Gerado em ${new Date().toLocaleString('pt-BR')}${periodLabel ? ' · período do burn-up: '+esc(periodLabel) : ''}</p>
+<div class="summary">${document.getElementById('summary')?.innerHTML || ''}</div>
+<img class="chart" src="${out.toDataURL('image/png')}" />
+<h2>Principais demandas concluídas no período</h2>
+<table><thead><tr><th>#</th><th>Demanda</th><th>Sprint</th><th>Pts</th><th>Conclusão</th></tr></thead>
+<tbody>${rows}</tbody></table>
+</body></html>`);
+  win.document.close();
+  win.focus();
+  setTimeout(() => win.print(), 300);
+};
+
 /* "Detalhar os dados" (item 7): clicar num ponto do gráfico lista as tasks
    que entraram no escopo ou foram concluídas naquele dia exato. */
 function sameDay(d1, d2) {
