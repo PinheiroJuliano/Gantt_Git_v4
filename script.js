@@ -2321,6 +2321,7 @@ window.editProject = function(id) {
   const p = projects.find(x=>x.id===id); if(!p) return;
   document.getElementById('cfgProjEditId').value   = p.id;
   document.getElementById('cfgProjName').value      = p.name||'';
+  document.getElementById('cfgProjDelivery').value  = p.estimatedDelivery||'';
   document.getElementById('cfgProjFormTitle').textContent = 'Editar Projeto';
   document.getElementById('cfgProjForm').style.display='';
 };
@@ -2338,12 +2339,14 @@ window.deleteProject = function(id) {
 window.openNewProjectForm = function() {
   document.getElementById('cfgProjEditId').value='';
   document.getElementById('cfgProjName').value='';
+  document.getElementById('cfgProjDelivery').value='';
   document.getElementById('cfgProjFormTitle').textContent='Novo Projeto';
   document.getElementById('cfgProjForm').style.display='';
 };
 
 window.saveNewProject = function() {
   const name   = document.getElementById('cfgProjName').value.trim();
+  const estimatedDelivery = document.getElementById('cfgProjDelivery')?.value || null;
   const editId = document.getElementById('cfgProjEditId')?.value?.trim();
 
   if (!name) { alert('Informe o nome do projeto.'); return; }
@@ -2355,11 +2358,11 @@ window.saveNewProject = function() {
 
   if (editId) {
     const idx=projects.findIndex(p=>p.id===editId);
-    if (idx!==-1) projects[idx]={...projects[idx],name};
+    if (idx!==-1) projects[idx]={...projects[idx],name,estimatedDelivery};
   } else {
     const id='proj_'+Date.now();
     projects.push({
-      id, name, firebaseConfig: existingFirebase,
+      id, name, estimatedDelivery, firebaseConfig: existingFirebase,
       kanbanColumns: DEFAULT_KANBAN_COLUMNS.map(c => ({...c})),
       tags: [], members: [], archived: false,
     });
@@ -3232,6 +3235,20 @@ function renderBurnup() {
     countEl.textContent = `${totalDone}/${totalScope} pts concluídos`;
   }
 }
+/* Todas as tasks de uma Fase — soma das tasks de todos os Milestones/Sprints
+   vinculados a ela. Mesmo padrão de getTasksForPeriod, um nível acima. */
+function getTasksForFase(fase) {
+  const periodIds = new Set(periods.filter(p => p.phaseId === fase.id).map(p => p.id));
+  const sprintIds = new Set(internalMilestones.filter(m => periodIds.has(m.periodId)).map(m => m.id));
+  return allIssues.filter(t => sprintIds.has(t.internalMilestoneId));
+}
+function getFaseStats(fase) {
+  const tasks = getTasksForFase(fase);
+  const pct = tasks.length ? Math.round(tasks.reduce((s,t) => s+(t.pct||0), 0) / tasks.length) : 0;
+  const done = tasks.filter(t => t.status === 'Concluída').length;
+  return { pct, total: tasks.length, done };
+}
+
 /* ─── EXPORTAÇÃO (gráfico isolado em PNG, e relatório completo pra impressão/PDF) ─── */
 /* O canvas do Chart.js não tem fundo próprio (fica transparente, seguindo o
    tema escuro da página) — desenha sobre um canvas novo com a cor de fundo
@@ -3308,6 +3325,94 @@ window.exportAcompanhamentoReport = function() {
   win.document.close();
   win.focus();
   setTimeout(() => win.print(), 300);
+};
+
+/* Slide único (OPR — "One Page Report") em .pptx de verdade, gerado 100% no
+   navegador via PptxGenJS (sem backend, mesmo padrão do Chart.js como
+   dependência externa carregada por CDN) — abre/edita no PowerPoint ou
+   Google Slides normalmente. */
+window.exportOprSlide = async function() {
+  if (typeof PptxGenJS === 'undefined') { alert('Biblioteca de exportação (PptxGenJS) não carregou — verifique sua conexão e tente de novo.'); return; }
+  const chartCanvas = burnupCanvasWithBg();
+  if (!chartCanvas) { alert('Nenhum gráfico pra exportar ainda.'); return; }
+  const proj = getActiveProject();
+  if (!proj) { alert('Nenhum projeto ativo.'); return; }
+
+  const fromEl = document.getElementById('burnupFrom'), toEl = document.getElementById('burnupTo');
+  const from = fromEl?.value || '', to = toEl?.value || '';
+
+  const totalPct = allIssues.length ? Math.round(allIssues.reduce((s,t) => s+(t.pct||0), 0) / allIssues.length) : 0;
+  const counts = {};
+  allIssues.forEach(t => { counts[t.status] = (counts[t.status]||0)+1; });
+
+  const completed = allIssues
+    .filter(t => t.status === 'Concluída' && t.completedAt)
+    .map(t => ({ task: t, date: tsToDate(t.completedAt) }))
+    .filter(t => t.date && (!from || fmt(t.date) >= from) && (!to || fmt(t.date) <= to))
+    .sort((a,b) => (Number(b.task.points)||0) - (Number(a.task.points)||0) || b.date - a.date)
+    .slice(0, 6);
+
+  const pptx = new PptxGenJS();
+  const slide = pptx.addSlide();
+  const NAVY = '1B2A4A', BLUE = '2E6FCC', GREEN = '2F9E44', GRAY = '6B7280', LIGHT = 'E5E7EB';
+
+  slide.addText(proj.name, { x:0.35, y:0.2, w:6.4, h:0.4, fontSize:20, bold:true, color:NAVY });
+  slide.addText('One Page Report', { x:0.35, y:0.58, w:4, h:0.25, fontSize:11, color:GRAY });
+  slide.addText(`Gerado em ${new Date().toLocaleString('pt-BR')}`, { x:0.35, y:0.8, w:4, h:0.22, fontSize:8, color:GRAY });
+  slide.addText(
+    proj.estimatedDelivery ? `Entrega estimada: ${fmtBR(proj.estimatedDelivery)}` : 'Entrega estimada: a definir',
+    { x:6.75, y:0.28, w:2.9, h:0.4, fontSize:12, bold:true, color:NAVY, align:'right' }
+  );
+
+  const kpis = [
+    { label:'% concluído (médio)', value:`${totalPct}%`, color:BLUE },
+    { label:'Em andamento', value:String(counts['Andamento']||0), color:BLUE },
+    { label:'Concluídas', value:String(counts['Concluída']||0), color:GREEN },
+    { label:'Aguardando', value:String(counts['Aguardando']||0), color:GRAY },
+  ];
+  const kpiW=2.3, kpiGap=0.1, kpiX0=0.35, kpiY=1.15;
+  kpis.forEach((k,i) => {
+    const x = kpiX0 + i*(kpiW+kpiGap);
+    slide.addShape(pptx.ShapeType.roundRect, { x, y:kpiY, w:kpiW, h:0.6, rectRadius:0.06, fill:{color:'F5F6F8'}, line:{color:LIGHT, width:0.75} });
+    slide.addText(k.value, { x, y:kpiY+0.03, w:kpiW, h:0.32, fontSize:16, bold:true, color:k.color, align:'center' });
+    slide.addText(k.label, { x, y:kpiY+0.35, w:kpiW, h:0.2, fontSize:8, color:GRAY, align:'center' });
+  });
+
+  const faseX=0.35, faseY=2.0, faseW=3.0;
+  slide.addText('FASES', { x:faseX, y:faseY, w:faseW, h:0.22, fontSize:10, bold:true, color:GRAY });
+  let fy = faseY + 0.3;
+  [...phases].sort((a,b) => (a.order||0)-(b.order||0)).forEach(fase => {
+    const stats = getFaseStats(fase);
+    const barColor = (fase.color || '#'+BLUE).replace('#','');
+    slide.addText(fase.name, { x:faseX, y:fy, w:faseW, h:0.5, fontSize:10, bold:true, color:NAVY, valign:'top', wrap:true });
+    slide.addShape(pptx.ShapeType.roundRect, { x:faseX, y:fy+0.42, w:faseW, h:0.12, rectRadius:0.02, fill:{color:LIGHT}, line:{type:'none'} });
+    slide.addShape(pptx.ShapeType.roundRect, { x:faseX, y:fy+0.42, w:Math.max(0.05, faseW*Math.min(100,stats.pct)/100), h:0.12, rectRadius:0.02, fill:{color:barColor}, line:{type:'none'} });
+    slide.addText(`${stats.pct}% · ${stats.done}/${stats.total} task(s)`, { x:faseX, y:fy+0.56, w:faseW, h:0.2, fontSize:8, color:GRAY });
+    fy += 0.9;
+  });
+
+  slide.addImage({ data: chartCanvas.toDataURL('image/png'), x:3.6, y:2.0, w:6.05, h:2.1 });
+
+  const tableY = 4.3;
+  slide.addText('PRINCIPAIS DEMANDAS CONCLUÍDAS', { x:0.35, y:tableY, w:6, h:0.2, fontSize:10, bold:true, color:GRAY });
+  const headRow = [
+    { text:'Demanda', options:{ bold:true, fill:{color:'F5F6F8'}, fontSize:9 } },
+    { text:'Sprint', options:{ bold:true, fill:{color:'F5F6F8'}, fontSize:9 } },
+    { text:'Pts', options:{ bold:true, fill:{color:'F5F6F8'}, fontSize:9, align:'center' } },
+  ];
+  const bodyRows = completed.length
+    ? completed.map(({task}) => {
+        const sprint = internalMilestones.find(m => m.id === task.internalMilestoneId);
+        return [
+          { text:`#${task.iid} ${task.title}`, options:{ fontSize:9 } },
+          { text: sprint?.name || '—', options:{ fontSize:9 } },
+          { text: String(task.points||0), options:{ fontSize:9, align:'center' } },
+        ];
+      })
+    : [[{ text:'Nenhuma demanda concluída no período selecionado.', options:{ colspan:3, fontSize:9, color:GRAY, align:'center' } }]];
+  slide.addTable([headRow, ...bodyRows], { x:0.35, y:tableY+0.24, w:9.4, colW:[6.6,2.0,0.8], border:{type:'solid', color:LIGHT, pt:0.5}, autoPage:false });
+
+  await pptx.writeFile({ fileName: `opr-${slugify(proj.name)}-${fmt(TODAY)}.pptx` });
 };
 
 /* "Detalhar os dados" (item 7): clicar num ponto do gráfico lista as tasks

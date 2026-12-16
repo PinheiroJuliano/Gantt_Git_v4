@@ -114,6 +114,7 @@
         <button class="btn" onclick="resetBurnupFilters()">↺ Resetar</button>
         <button class="btn" onclick="exportBurnupChartImage()">🖼 Exportar gráfico</button>
         <button class="btn" onclick="exportAcompanhamentoReport()">📄 Exportar relatório</button>
+        <button class="btn" onclick="exportOprSlide()">📊 Exportar OPR (PowerPoint)</button>
         <span id="burnupCount" style="margin-left:auto;font-size:10px;color:var(--text3)"></span>
     </div>
 
@@ -640,6 +641,10 @@
                         <label class="form-label">Nome do Projeto *</label>
                         <input type="text" id="cfgProjName" placeholder="Ex: EPC, Precatórios…" />
                     </div>
+                    <div class="form-group">
+                        <label class="form-label">Entrega estimada</label>
+                        <input type="date" id="cfgProjDelivery" />
+                    </div>
                 </div>
                 <div class="form-actions">
                     <button class="btn" onclick="cancelProjForm()">Cancelar</button>
@@ -831,6 +836,7 @@
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-auth-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore-compat.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+    <script src="https://cdn.jsdelivr.net/npm/pptxgenjs@4.0.1/dist/pptxgen.bundle.js"></script>
     <script src="script.js?v=20261202-kanban"></script>
 </body>
 
