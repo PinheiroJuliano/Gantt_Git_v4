@@ -3446,14 +3446,74 @@ function renderEmmaImportButton() {
   if (userProfile?.role !== 'admin') { wrap.innerHTML = ''; return; }
   const proj = getActiveProject();
   if (proj?.emmaImportedAt) {
-    wrap.innerHTML = `<p class="modal-cfg-hint">Demandas EMMA Orchestrator importadas em ${new Date(proj.emmaImportedAt).toLocaleString('pt-BR')}.</p>`;
+    wrap.innerHTML = `<p class="modal-cfg-hint">Demandas EMMA Orchestrator importadas em ${new Date(proj.emmaImportedAt).toLocaleString('pt-BR')}.</p>
+      <button class="btn" onclick="fixEmmaSprintOrder()">🔧 Corrigir ordem das Sprints e sincronizar com a nuvem</button>`;
     return;
   }
   wrap.innerHTML = `<button class="btn" onclick="runEmmaImport()">⇪ Importar demandas EMMA Orchestrator (planilha, uma vez)</button>`;
 }
+/* Repara um import já feito: o import original só gravava Fases/Milestones/
+   Sprints em localStorage (saveMilestonesLocal), sem empurrar pra nuvem
+   (saveToCentralData) — e as Sprints da Fase 1 saíam com datas empatadas
+   (a planilha só tem "Conclusão", não "Início", nessa fase), o que
+   embaralhava a ordem na tela de Fases (que ordena Sprint por start). */
+window.fixEmmaSprintOrder = async function() {
+  if (!db) { alert('Firestore não configurado.'); return; }
+  if (!confirm('Corrigir a ordem das Sprints importadas (EMMA Orchestrator) e sincronizar Fases/Milestones/Sprints com a nuvem?')) return;
+  try {
+    const faseNames = [...new Set(EMMA_IMPORT_DATA.map(r => r.fase))];
+    faseNames.forEach(faseName => {
+      const phase = phases.find(p => p.name === faseName);
+      const period = phase && periods.find(p => p.phaseId === phase.id && p.name === 'Execução');
+      if (!period) return;
+      const sprintDates = computeEmmaSprintDates(faseName);
+      Object.keys(sprintDates).forEach(frenteName => {
+        const sprint = internalMilestones.find(m => m.periodId === period.id && m.name === frenteName);
+        if (!sprint) return;
+        sprint.start = sprintDates[frenteName].start;
+        sprint.end = sprintDates[frenteName].end;
+      });
+    });
+    saveMilestonesLocal();
+    await saveToCentralData();
+    alert('Ordem corrigida e sincronizada com a nuvem.');
+    render();
+  } catch(e) {
+    console.error('Erro ao corrigir ordem das Sprints EMMA:', e);
+    alert('Erro ao corrigir — veja o console.');
+  }
+};
 function nearestFibonacci(n) {
   if (!n) return 2;
   return FIBONACCI_WEIGHTS.reduce((best, w) => Math.abs(w - n) < Math.abs(best - n) ? w : best, FIBONACCI_WEIGHTS[0]);
+}
+function addDaysStr(dateStr, days) {
+  const d = parseD(dateStr);
+  d.setDate(d.getDate() + days);
+  return fmt(d);
+}
+/* Calcula start/end de cada Sprint (Frente) na ordem natural em que aparecem
+   na planilha (S1, S2, ... / C1, C2, ...), empurrando o start 1 dia pra
+   frente sempre que a data real empataria ou ficaria antes da Sprint
+   anterior da mesma Fase — a planilha só registra "Conclusão" na Fase 1 (sem
+   "Início"), então várias Frentes "terminam" no mesmo dia e, sem esse ajuste,
+   a ordenação por data (usada em toda a tela de Fases/Macro) embaralha a
+   sequência natural das Sprints. */
+function computeEmmaSprintDates(faseName) {
+  const frentesNaFase = [...new Set(EMMA_IMPORT_DATA.filter(r => r.fase === faseName).map(r => r.frente))];
+  const result = {};
+  let prevStart = null;
+  frentesNaFase.forEach(frenteName => {
+    const rows = EMMA_IMPORT_DATA.filter(r => r.fase === faseName && r.frente === frenteName);
+    const dates = rows.map(r => r.inicio || r.conclusao).filter(Boolean).sort();
+    let start = dates[0] || fmt(TODAY);
+    let end = dates[dates.length - 1] || start;
+    if (prevStart && start <= prevStart) start = addDaysStr(prevStart, 1);
+    if (end < start) end = start;
+    prevStart = start;
+    result[frenteName] = { start, end };
+  });
+  return result;
 }
 window.runEmmaImport = async function() {
   if (!db) { alert('Firestore não configurado.'); return; }
@@ -3481,17 +3541,16 @@ window.runEmmaImport = async function() {
         period = { id: 'period_'+Date.now()+'_'+Math.random().toString(36).slice(2,7), name: PERIOD_IMPORT_NAME, color: phase.color, start: null, end: null, phaseId: phase.id };
         periods.push(period);
       }
-      const frentesNaFase = [...new Set(EMMA_IMPORT_DATA.filter(r => r.fase === faseName).map(r => r.frente))];
-      frentesNaFase.forEach(frenteName => {
+      const sprintDates = computeEmmaSprintDates(faseName);
+      Object.keys(sprintDates).forEach(frenteName => {
         let sprint = internalMilestones.find(m => m.periodId === period.id && m.name === frenteName);
         if (!sprint) {
           const rows = EMMA_IMPORT_DATA.filter(r => r.fase === faseName && r.frente === frenteName);
-          const dates = rows.map(r => r.inicio || r.conclusao).filter(Boolean).sort();
           const allDone = rows.every(r => r.status === 'Concluído');
           sprint = {
             id: `ms_${Date.now()}_${Math.random().toString(36).slice(2,7)}`,
             name: frenteName, color: phase.color, periodId: period.id,
-            start: dates[0] || fmt(TODAY), end: dates[dates.length-1] || fmt(TODAY),
+            start: sprintDates[frenteName].start, end: sprintDates[frenteName].end,
             status: allDone ? 'Concluída' : 'Andamento', history: '', issueIids: [],
           };
           internalMilestones.push(sprint);
@@ -3500,6 +3559,7 @@ window.runEmmaImport = async function() {
       });
     });
     saveMilestonesLocal();
+    await saveToCentralData();
 
     // 3) Cria as tasks
     const cols = getProjectColumns();
