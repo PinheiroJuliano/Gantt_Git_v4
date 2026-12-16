@@ -3355,14 +3355,19 @@ window.exportOprSlide = async function() {
   const pptx = new PptxGenJS();
   const slide = pptx.addSlide();
   const NAVY = '1B2A4A', BLUE = '2E6FCC', GREEN = '2F9E44', GRAY = '6B7280', LIGHT = 'E5E7EB';
+  // Slide 16:9 (10 x 5.63in) — orçamento de altura apertado de propósito:
+  // cabeçalho/KPIs/Fases/gráfico ficam compactos pra sobrar espaço garantido
+  // pra tabela de demandas, que é o elemento de altura mais imprevisível
+  // (varia com o nº de linhas e se o texto quebra).
+  const truncate = (s, n) => (s && s.length > n) ? s.slice(0, n-1) + '…' : (s || '');
+  const sprintCode = (ms) => ms?.name ? ms.name.split(' · ')[0] : '—';
 
-  slide.addText(proj.name, { x:0.35, y:0.2, w:6.4, h:0.4, fontSize:20, bold:true, color:NAVY });
-  slide.addText('One Page Report', { x:0.35, y:0.58, w:4, h:0.25, fontSize:11, color:GRAY });
-  slide.addText(`Gerado em ${new Date().toLocaleString('pt-BR')}`, { x:0.35, y:0.8, w:4, h:0.22, fontSize:8, color:GRAY });
+  slide.addText(proj.name, { x:0.35, y:0.15, w:6.3, h:0.32, fontSize:18, bold:true, color:NAVY });
   slide.addText(
     proj.estimatedDelivery ? `Entrega estimada: ${fmtBR(proj.estimatedDelivery)}` : 'Entrega estimada: a definir',
-    { x:6.75, y:0.28, w:2.9, h:0.4, fontSize:12, bold:true, color:NAVY, align:'right' }
+    { x:7.0, y:0.18, w:2.65, h:0.3, fontSize:11, bold:true, color:NAVY, align:'right' }
   );
+  slide.addText(`One Page Report · Gerado em ${new Date().toLocaleString('pt-BR')}`, { x:0.35, y:0.5, w:6.3, h:0.18, fontSize:8, color:GRAY });
 
   const kpis = [
     { label:'% concluído (médio)', value:`${totalPct}%`, color:BLUE },
@@ -3370,47 +3375,48 @@ window.exportOprSlide = async function() {
     { label:'Concluídas', value:String(counts['Concluída']||0), color:GREEN },
     { label:'Aguardando', value:String(counts['Aguardando']||0), color:GRAY },
   ];
-  const kpiW=2.3, kpiGap=0.1, kpiX0=0.35, kpiY=1.15;
+  const kpiW=2.3, kpiGap=0.1, kpiX0=0.35, kpiY=0.76;
   kpis.forEach((k,i) => {
     const x = kpiX0 + i*(kpiW+kpiGap);
-    slide.addShape(pptx.ShapeType.roundRect, { x, y:kpiY, w:kpiW, h:0.6, rectRadius:0.06, fill:{color:'F5F6F8'}, line:{color:LIGHT, width:0.75} });
-    slide.addText(k.value, { x, y:kpiY+0.03, w:kpiW, h:0.32, fontSize:16, bold:true, color:k.color, align:'center' });
-    slide.addText(k.label, { x, y:kpiY+0.35, w:kpiW, h:0.2, fontSize:8, color:GRAY, align:'center' });
+    slide.addShape(pptx.ShapeType.roundRect, { x, y:kpiY, w:kpiW, h:0.46, rectRadius:0.05, fill:{color:'F5F6F8'}, line:{color:LIGHT, width:0.75} });
+    slide.addText(k.value, { x, y:kpiY+0.02, w:kpiW, h:0.26, fontSize:14, bold:true, color:k.color, align:'center' });
+    slide.addText(k.label, { x, y:kpiY+0.28, w:kpiW, h:0.16, fontSize:7, color:GRAY, align:'center' });
   });
 
-  const faseX=0.35, faseY=2.0, faseW=3.0;
-  slide.addText('FASES', { x:faseX, y:faseY, w:faseW, h:0.22, fontSize:10, bold:true, color:GRAY });
-  let fy = faseY + 0.3;
+  const faseX=0.35, faseY=1.3, faseW=3.0;
+  slide.addText('FASES', { x:faseX, y:faseY, w:faseW, h:0.18, fontSize:9, bold:true, color:GRAY });
+  let fy = faseY + 0.24;
   [...phases].sort((a,b) => (a.order||0)-(b.order||0)).forEach(fase => {
     const stats = getFaseStats(fase);
     const barColor = (fase.color || '#'+BLUE).replace('#','');
-    slide.addText(fase.name, { x:faseX, y:fy, w:faseW, h:0.5, fontSize:10, bold:true, color:NAVY, valign:'top', wrap:true });
-    slide.addShape(pptx.ShapeType.roundRect, { x:faseX, y:fy+0.42, w:faseW, h:0.12, rectRadius:0.02, fill:{color:LIGHT}, line:{type:'none'} });
-    slide.addShape(pptx.ShapeType.roundRect, { x:faseX, y:fy+0.42, w:Math.max(0.05, faseW*Math.min(100,stats.pct)/100), h:0.12, rectRadius:0.02, fill:{color:barColor}, line:{type:'none'} });
-    slide.addText(`${stats.pct}% · ${stats.done}/${stats.total} task(s)`, { x:faseX, y:fy+0.56, w:faseW, h:0.2, fontSize:8, color:GRAY });
-    fy += 0.9;
+    slide.addText(fase.name, { x:faseX, y:fy, w:faseW, h:0.2, fontSize:9, bold:true, color:NAVY, valign:'top', wrap:false, fit:'shrink' });
+    slide.addShape(pptx.ShapeType.roundRect, { x:faseX, y:fy+0.22, w:faseW, h:0.1, rectRadius:0.02, fill:{color:LIGHT}, line:{type:'none'} });
+    slide.addShape(pptx.ShapeType.roundRect, { x:faseX, y:fy+0.22, w:Math.max(0.05, faseW*Math.min(100,stats.pct)/100), h:0.1, rectRadius:0.02, fill:{color:barColor}, line:{type:'none'} });
+    slide.addText(`${stats.pct}% · ${stats.done}/${stats.total} task(s)`, { x:faseX, y:fy+0.34, w:faseW, h:0.16, fontSize:7, color:GRAY });
+    fy += 0.54;
   });
 
-  slide.addImage({ data: chartCanvas.toDataURL('image/png'), x:3.6, y:2.0, w:6.05, h:2.1 });
+  slide.addImage({ data: chartCanvas.toDataURL('image/png'), x:3.6, y:faseY, w:6.05, h:1.7 });
 
-  const tableY = 4.3;
-  slide.addText('PRINCIPAIS DEMANDAS CONCLUÍDAS', { x:0.35, y:tableY, w:6, h:0.2, fontSize:10, bold:true, color:GRAY });
+  const tableY = 3.12;
+  slide.addText('PRINCIPAIS DEMANDAS CONCLUÍDAS', { x:0.35, y:tableY, w:6, h:0.18, fontSize:9, bold:true, color:GRAY });
+  const CELL_OPTS = { fontSize:8, margin:[0.02,0.04,0.02,0.04], valign:'middle' };
   const headRow = [
-    { text:'Demanda', options:{ bold:true, fill:{color:'F5F6F8'}, fontSize:9 } },
-    { text:'Sprint', options:{ bold:true, fill:{color:'F5F6F8'}, fontSize:9 } },
-    { text:'Pts', options:{ bold:true, fill:{color:'F5F6F8'}, fontSize:9, align:'center' } },
+    { text:'Demanda', options:{ ...CELL_OPTS, bold:true, fill:{color:'F5F6F8'} } },
+    { text:'Sprint', options:{ ...CELL_OPTS, bold:true, fill:{color:'F5F6F8'} } },
+    { text:'Pts', options:{ ...CELL_OPTS, bold:true, fill:{color:'F5F6F8'}, align:'center' } },
   ];
   const bodyRows = completed.length
     ? completed.map(({task}) => {
         const sprint = internalMilestones.find(m => m.id === task.internalMilestoneId);
         return [
-          { text:`#${task.iid} ${task.title}`, options:{ fontSize:9 } },
-          { text: sprint?.name || '—', options:{ fontSize:9 } },
-          { text: String(task.points||0), options:{ fontSize:9, align:'center' } },
+          { text: truncate(`#${task.iid} ${task.title}`, 62), options:CELL_OPTS },
+          { text: sprintCode(sprint), options:CELL_OPTS },
+          { text: String(task.points||0), options:{ ...CELL_OPTS, align:'center' } },
         ];
       })
-    : [[{ text:'Nenhuma demanda concluída no período selecionado.', options:{ colspan:3, fontSize:9, color:GRAY, align:'center' } }]];
-  slide.addTable([headRow, ...bodyRows], { x:0.35, y:tableY+0.24, w:9.4, colW:[6.6,2.0,0.8], border:{type:'solid', color:LIGHT, pt:0.5}, autoPage:false });
+    : [[{ text:'Nenhuma demanda concluída no período selecionado.', options:{ ...CELL_OPTS, colspan:3, color:GRAY, align:'center' } }]];
+  slide.addTable([headRow, ...bodyRows], { x:0.35, y:tableY+0.2, w:9.4, colW:[7.4,1.2,0.8], border:{type:'solid', color:LIGHT, pt:0.5}, autoPage:false, rowH:0.26 });
 
   await pptx.writeFile({ fileName: `opr-${slugify(proj.name)}-${fmt(TODAY)}.pptx` });
 };
