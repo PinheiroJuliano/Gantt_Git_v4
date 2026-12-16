@@ -3447,40 +3447,87 @@ function renderEmmaImportButton() {
   const proj = getActiveProject();
   if (proj?.emmaImportedAt) {
     wrap.innerHTML = `<p class="modal-cfg-hint">Demandas EMMA Orchestrator importadas em ${new Date(proj.emmaImportedAt).toLocaleString('pt-BR')}.</p>
-      <button class="btn" onclick="fixEmmaSprintOrder()">🔧 Corrigir ordem das Sprints e sincronizar com a nuvem</button>`;
+      <button class="btn" onclick="rebuildEmmaSprints()">🔧 Reconstruir Fases/Milestones/Sprints e relinkar tasks</button>`;
     return;
   }
   wrap.innerHTML = `<button class="btn" onclick="runEmmaImport()">⇪ Importar demandas EMMA Orchestrator (planilha, uma vez)</button>`;
 }
-/* Repara um import já feito: o import original só gravava Fases/Milestones/
-   Sprints em localStorage (saveMilestonesLocal), sem empurrar pra nuvem
-   (saveToCentralData) — e as Sprints da Fase 1 saíam com datas empatadas
-   (a planilha só tem "Conclusão", não "Início", nessa fase), o que
-   embaralhava a ordem na tela de Fases (que ordena Sprint por start). */
-window.fixEmmaSprintOrder = async function() {
+/* Repara um import já feito: a versão original do import só gravava
+   Fases/Milestones/Sprints em localStorage (saveMilestonesLocal), sem
+   empurrar pra nuvem (saveToCentralData) — então um reload numa sessão sem
+   esse cache local perde essa árvore inteira (as tasks ficam intactas, numa
+   subcoleção à parte). Esta função recria o que estiver faltando (reaproveita
+   o que já existir, pelo nome) com as datas corrigidas — a Fase 1 só tem
+   "Conclusão" na planilha, sem "Início", então várias Frentes "terminam" no
+   mesmo dia e, sem o ajuste de computeEmmaSprintDates, a ordenação por data
+   (usada na tela de Fases/Macro) embaralha a sequência natural das Sprints —
+   e relinka cada task já existente (casando pelo título, que começa com o
+   ID da planilha) pro Sprint certo, sem criar nenhuma task nova. */
+window.rebuildEmmaSprints = async function() {
   if (!db) { alert('Firestore não configurado.'); return; }
-  if (!confirm('Corrigir a ordem das Sprints importadas (EMMA Orchestrator) e sincronizar Fases/Milestones/Sprints com a nuvem?')) return;
+  if (!confirm('Reconstruir Fases/Milestones/Sprints do EMMA Orchestrator e relinkar as tasks já importadas com o Sprint certo? (não cria nenhuma task nova)')) return;
   try {
     const faseNames = [...new Set(EMMA_IMPORT_DATA.map(r => r.fase))];
+    faseNames.forEach(name => {
+      if (!phases.find(p => p.name === name)) {
+        phases.push({ id: 'phase_'+Date.now()+'_'+Math.random().toString(36).slice(2,7), name, color: MS_COLOR_POOL[phases.length % MS_COLOR_POOL.length], order: phases.length });
+      }
+    });
+
+    const PERIOD_IMPORT_NAME = 'Execução';
+    const sprintIdByFaseFrente = {};
     faseNames.forEach(faseName => {
       const phase = phases.find(p => p.name === faseName);
-      const period = phase && periods.find(p => p.phaseId === phase.id && p.name === 'Execução');
-      if (!period) return;
+      let period = periods.find(p => p.phaseId === phase.id && p.name === PERIOD_IMPORT_NAME);
+      if (!period) {
+        period = { id: 'period_'+Date.now()+'_'+Math.random().toString(36).slice(2,7), name: PERIOD_IMPORT_NAME, color: phase.color, start: null, end: null, phaseId: phase.id };
+        periods.push(period);
+      }
       const sprintDates = computeEmmaSprintDates(faseName);
       Object.keys(sprintDates).forEach(frenteName => {
-        const sprint = internalMilestones.find(m => m.periodId === period.id && m.name === frenteName);
-        if (!sprint) return;
-        sprint.start = sprintDates[frenteName].start;
-        sprint.end = sprintDates[frenteName].end;
+        let sprint = internalMilestones.find(m => m.periodId === period.id && m.name === frenteName);
+        const rows = EMMA_IMPORT_DATA.filter(r => r.fase === faseName && r.frente === frenteName);
+        const allDone = rows.every(r => r.status === 'Concluído');
+        if (!sprint) {
+          sprint = {
+            id: `ms_${Date.now()}_${Math.random().toString(36).slice(2,7)}`,
+            name: frenteName, color: phase.color, periodId: period.id,
+            start: sprintDates[frenteName].start, end: sprintDates[frenteName].end,
+            status: allDone ? 'Concluída' : 'Andamento', history: '', issueIids: [],
+          };
+          internalMilestones.push(sprint);
+        } else {
+          sprint.start = sprintDates[frenteName].start;
+          sprint.end = sprintDates[frenteName].end;
+        }
+        sprintIdByFaseFrente[faseName+'|'+frenteName] = sprint.id;
       });
     });
     saveMilestonesLocal();
     await saveToCentralData();
-    alert('Ordem corrigida e sincronizada com a nuvem.');
+
+    // Relinka as tasks já existentes (título = "<id> — <item>") pro Sprint certo
+    const rowById = {};
+    EMMA_IMPORT_DATA.forEach(r => { rowById[r.id] = r; });
+    const snap = await tasksCollection().get();
+    let relinked = 0;
+    for (const doc of snap.docs) {
+      const title = doc.data().title || '';
+      const rowId = title.split(' — ')[0].trim();
+      const row = rowById[rowId];
+      if (!row) continue;
+      const sprintId = sprintIdByFaseFrente[row.fase+'|'+row.frente];
+      if (sprintId && doc.data().internalMilestoneId !== sprintId) {
+        await doc.ref.update({ internalMilestoneId: sprintId });
+        relinked++;
+      }
+    }
+
+    alert(`Hierarquia reconstruída e ${relinked} task(s) relinkada(s) ao Sprint certo.`);
     render();
   } catch(e) {
-    console.error('Erro ao corrigir ordem das Sprints EMMA:', e);
-    alert('Erro ao corrigir — veja o console.');
+    console.error('Erro ao reconstruir hierarquia EMMA:', e);
+    alert('Erro ao reconstruir — veja o console.');
   }
 };
 function nearestFibonacci(n) {
