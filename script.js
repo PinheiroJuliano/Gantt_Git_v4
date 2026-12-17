@@ -3674,6 +3674,11 @@ window.rebuildEmmaSprints = async function() {
         periods.push(period);
       }
       const sprintDates = computeEmmaSprintDates(faseName);
+      // Mesmo reparo do emmaImportCore: o Milestone também precisa do
+      // próprio start/end (pra aparecer no burn-up e no Acompanhamento).
+      const allDates = Object.values(sprintDates);
+      period.start = allDates.map(d => d.start).sort()[0] || null;
+      period.end = allDates.map(d => d.end).sort().slice(-1)[0] || null;
       Object.keys(sprintDates).forEach(frenteName => {
         let sprint = internalMilestones.find(m => m.periodId === period.id && m.name === frenteName);
         const rows = EMMA_IMPORT_DATA.filter(r => r.fase === faseName && r.frente === frenteName);
@@ -3781,6 +3786,13 @@ async function emmaImportCore() {
       periods.push(period);
     }
     const sprintDates = computeEmmaSprintDates(faseName);
+    // O Milestone (period) precisa do próprio start/end pra aparecer como
+    // faixa colorida no burn-up e pra entrar na busca do Milestone "atual"
+    // do Acompanhamento — sem isso ele cobre as Sprints mas fica sem
+    // intervalo de datas dele mesmo.
+    const allDates = Object.values(sprintDates);
+    period.start = allDates.map(d => d.start).sort()[0] || null;
+    period.end = allDates.map(d => d.end).sort().slice(-1)[0] || null;
     Object.keys(sprintDates).forEach(frenteName => {
       let sprint = internalMilestones.find(m => m.periodId === period.id && m.name === frenteName);
       if (!sprint) {
