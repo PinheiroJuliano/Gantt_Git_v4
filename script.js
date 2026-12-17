@@ -3059,13 +3059,19 @@ const milestoneBandsPlugin = {
     const cfg = chart.options.plugins?.milestoneBands;
     if (!cfg?.bands?.length) return;
     const { chartArea, ctx } = chart;
+    // A faixa fica no topo absoluto do canvas (y=0), não colada em
+    // chartArea.top: o espaço reservado por layout.padding.top fica ACIMA
+    // da legenda do Chart.js (que por sua vez fica colada em chartArea.top
+    // sem nenhum respiro) — desenhar relativo a chartArea.top fazia a faixa
+    // cair em cima do texto da legenda.
+    const ribbonTop = 0;
     ctx.save();
     cfg.bands.forEach(b => {
       const x0 = pixelForIdx(chartArea, b.idxStart, cfg.maxIdx);
       const x1 = pixelForIdx(chartArea, b.idxEnd, cfg.maxIdx);
       const w = Math.max(1, x1 - x0);
       ctx.fillStyle = b.period.color || '#2e6fcc';
-      ctx.fillRect(x0, chartArea.top - MS_BAND_RIBBON_H, w, MS_BAND_RIBBON_H);
+      ctx.fillRect(x0, ribbonTop, w, MS_BAND_RIBBON_H);
       // Nome do Milestone escrito direto na faixa — precisa aparecer também
       // numa imagem estática exportada (PNG/relatório/OPR), onde não tem
       // hover pra mostrar o tooltip.
@@ -3073,12 +3079,12 @@ const milestoneBandsPlugin = {
       if (label && w > 24) {
         ctx.save();
         ctx.beginPath();
-        ctx.rect(x0, chartArea.top - MS_BAND_RIBBON_H, w, MS_BAND_RIBBON_H);
+        ctx.rect(x0, ribbonTop, w, MS_BAND_RIBBON_H);
         ctx.clip();
         ctx.font = 'bold 12px Arial, sans-serif';
         ctx.fillStyle = readableTextColor(b.period.color);
         ctx.textBaseline = 'middle';
-        ctx.fillText(label, x0 + 6, chartArea.top - MS_BAND_RIBBON_H/2 + 1);
+        ctx.fillText(label, x0 + 6, ribbonTop + MS_BAND_RIBBON_H/2 + 1);
         ctx.restore();
       }
     });
@@ -3139,7 +3145,7 @@ function setupBurnupPan() {
     // internamente pelo devicePixelRatio) — mesma unidade de getBoundingClientRect.
     const mx = e.clientX - rect.left;
     const my = e.clientY - rect.top;
-    if (my < chartArea.top - MS_BAND_RIBBON_H || my > chartArea.top) { hideBurnupMsTooltip(); return; }
+    if (my < 0 || my > MS_BAND_RIBBON_H) { hideBurnupMsTooltip(); return; }
     const idx = cfg.maxIdx > 0 ? ((mx - chartArea.left) / (chartArea.right - chartArea.left)) * cfg.maxIdx : 0;
     const band = cfg.bands.find(b => idx >= b.idxStart - 0.001 && idx <= b.idxEnd + 0.001);
     if (!band) { hideBurnupMsTooltip(); return; }
