@@ -3558,265 +3558,150 @@ function renderBacklogImportButton() {
   const proj = getActiveProject();
   if (proj?.backlogImportedAt) {
     wrap.innerHTML = `<p class="modal-cfg-hint">Backlog TDA importado em ${new Date(proj.backlogImportedAt).toLocaleString('pt-BR')}.</p>
-      <button class="btn" onclick="rebuildTdaHierarchy()">🔧 Reconstruir Fases/Milestones/Sprints e relinkar tasks</button>
-      <button class="btn btn-danger" onclick="runBacklogTasksReplace()">🗑 Substituir tasks do backlog TDA (planilha nova)</button>`;
+      <button class="btn btn-danger" onclick="runBacklogFullReplace()">🗑 Substituir tudo (tasks + Fases/Milestones/Sprints)</button>`;
     return;
   }
   wrap.innerHTML = `<button class="btn" onclick="runBacklogImport()">⇪ Importar backlog TDA (planilha burn-up, uma vez)</button>`;
 }
-/* Repara a mesma falha de sincronização que o EMMA Orchestrator teve: o
-   runBacklogImport original só gravava Fases/Milestones/Sprints em
-   localStorage, sem empurrar pra nuvem — um reload sem esse cache local
-   perde essa árvore (as tasks ficam intactas, numa subcoleção à parte).
-   Só recria o que estiver faltando (reaproveita pelo nome o que já existir)
-   e relinka cada task existente (casando pelo título "TDA-NNN — ...") pro
-   Sprint certo, sem criar nenhuma task nova nem duplicar nada. */
-window.rebuildTdaHierarchy = async function() {
-  if (!db) { alert('Firestore não configurado.'); return; }
-  if (!confirm('Reconstruir Fases/Milestones/Sprints do backlog TDA e relinkar as tasks já importadas com o Sprint certo? (não cria nenhuma task nova)')) return;
-  try {
-    const PERIOD_IMPORT_NAME = 'Período inicial';
-    const SPRINT_IMPORT_NAME = 'Backlog importado';
-    const faseNames = [...new Set(BACKLOG_IMPORT_DATA.map(r => r.fase))];
-    const sprintIdByFase = {};
-    faseNames.forEach(name => {
-      let phase = phases.find(p => p.name === name);
-      if (!phase) {
-        phase = { id: 'phase_'+Date.now()+'_'+Math.random().toString(36).slice(2,7), name, color: MS_COLOR_POOL[phases.length % MS_COLOR_POOL.length], order: phases.length };
-        phases.push(phase);
-      }
-      let period = periods.find(p => p.phaseId === phase.id && p.name === PERIOD_IMPORT_NAME);
-      if (!period) {
-        period = { id: 'period_'+Date.now()+'_'+Math.random().toString(36).slice(2,7), name: PERIOD_IMPORT_NAME, color: phase.color, start: null, end: null, phaseId: phase.id };
-        periods.push(period);
-      }
-      const rowsInFase = BACKLOG_IMPORT_DATA.filter(r => r.fase === name);
-      const allDates = rowsInFase.flatMap(r => [r.inc, r.conc]).filter(Boolean).sort();
-      period.start = allDates[0] || period.start || fmt(TODAY);
-      period.end = allDates[allDates.length-1] || period.end || fmt(TODAY);
-      let sprint = internalMilestones.find(m => m.periodId === period.id && m.name === SPRINT_IMPORT_NAME);
-      if (!sprint) {
-        const dates = rowsInFase.map(r => r.inc).filter(Boolean).sort();
-        sprint = {
-          id: `ms_${Date.now()}_${Math.random().toString(36).slice(2,7)}`,
-          name: SPRINT_IMPORT_NAME, color: phase.color, periodId: period.id,
-          start: dates[0] || fmt(TODAY), end: dates[dates.length-1] || fmt(TODAY),
-          status: 'Andamento', history: '', issueIids: [],
-        };
-        internalMilestones.push(sprint);
-      }
-      sprintIdByFase[name] = sprint.id;
+/* Núcleo do import — cria Fase "Fase 1"/"Fase 2" (do jeito que vêm na
+   planilha), 1 Milestone "Período inicial" + 1 Sprint "Backlog importado"
+   por Fase, 1 tag por categoria, e as tasks. Reaproveitado tanto pelo
+   primeiro import (runBacklogImport) quanto pela substituição completa
+   (runBacklogFullReplace, que apaga tudo antes de chamar isso de novo). */
+async function backlogImportCore() {
+  // 1) Garante 1 Fase por valor distinto de "fase" nos dados
+  const faseNames = [...new Set(BACKLOG_IMPORT_DATA.map(r => r.fase))];
+  faseNames.forEach(name => {
+    if (!phases.find(p => p.name === name)) {
+      phases.push({ id: 'phase_'+Date.now()+'_'+Math.random().toString(36).slice(2,7), name, color: MS_COLOR_POOL[phases.length % MS_COLOR_POOL.length], order: phases.length });
+    }
+  });
+  // 2) Garante 1 Milestone "importado" por Fase, e 1 Sprint vinculado a ele
+  //    (sem isso as tasks importadas não apareceriam na visão Macro)
+  const sprintIdByFase = {};
+  const PERIOD_IMPORT_NAME = 'Período inicial';
+  const SPRINT_IMPORT_NAME = 'Backlog importado';
+  faseNames.forEach(name => {
+    const phase = phases.find(p => p.name === name);
+    let period = periods.find(p => p.phaseId === phase.id && p.name === PERIOD_IMPORT_NAME);
+    if (!period) {
+      period = { id: 'period_'+Date.now()+'_'+Math.random().toString(36).slice(2,7), name: PERIOD_IMPORT_NAME, color: phase.color, start: null, end: null, phaseId: phase.id };
+      periods.push(period);
+    }
+    // Milestone (period) também precisa do próprio start/end — sem isso
+    // ele não aparece como faixa colorida no burn-up nem entra na busca
+    // do Milestone "atual" do Acompanhamento (mesmo bug já corrigido no
+    // import do EMMA Orchestrator).
+    const rowsInFase = BACKLOG_IMPORT_DATA.filter(r => r.fase === name);
+    const allDates = rowsInFase.flatMap(r => [r.inc, r.conc]).filter(Boolean).sort();
+    period.start = allDates[0] || period.start || fmt(TODAY);
+    period.end = allDates[allDates.length-1] || period.end || fmt(TODAY);
+    let sprint = internalMilestones.find(m => m.periodId === period.id && m.name === SPRINT_IMPORT_NAME);
+    if (!sprint) {
+      const dates = rowsInFase.map(r => r.inc).filter(Boolean).sort();
+      sprint = {
+        id: `ms_${Date.now()}_${Math.random().toString(36).slice(2,7)}`,
+        name: SPRINT_IMPORT_NAME, color: phase.color, periodId: period.id,
+        start: dates[0] || fmt(TODAY), end: dates[dates.length-1] || fmt(TODAY),
+        status: 'Andamento', history: '', issueIids: [],
+      };
+      internalMilestones.push(sprint);
+    }
+    sprintIdByFase[name] = sprint.id;
+  });
+  saveMilestonesLocal();
+  await saveToCentralData();
+
+  // 3) Garante 1 tag por categoria distinta
+  const catNames = [...new Set(BACKLOG_IMPORT_DATA.map(r => r.cat))];
+  const proj = getActiveProject();
+  const tags = [...(proj.tags || [])];
+  catNames.forEach(name => {
+    if (!tags.find(t => t.name === name)) {
+      tags.push({ id: 'tag_'+Date.now()+'_'+Math.random().toString(36).slice(2,7), name, color: TAG_COLOR_POOL[tags.length % TAG_COLOR_POOL.length] });
+    }
+  });
+  const idxProj = projects.findIndex(p => p.id === activeProjectId);
+  projects[idxProj] = { ...projects[idxProj], tags };
+  saveProjectsLocal();
+
+  // 4) Cria as tasks
+  const cols = getProjectColumns();
+  const doneCol  = cols.find(c => c.isDoneColumn) || cols[cols.length-1];
+  const others   = cols.filter(c => c !== doneCol);
+  const todoCol  = others[0] || doneCol;
+  const doingCol = others[1] || todoCol;
+  const STATUS_TO_COLUMN = { 'Concluído': doneCol, 'Em andamento': doingCol, 'Pendente': todoCol };
+
+  let imported = 0;
+  for (const row of BACKLOG_IMPORT_DATA) {
+    const col = STATUS_TO_COLUMN[row.status] || todoCol;
+    const tagId = tags.find(t => t.name === row.cat)?.id;
+    const taskId = await createTask({
+      title: `${row.id} — ${row.item}`,
+      description: row.obs || '',
+      start: row.inc, end: row.conc,
+      points: row.pts || 1, priority: 'Média', impact: 'Médio',
+      columnId: col.id,
+      internalMilestoneId: sprintIdByFase[row.fase],
+      labels: tagId ? [tagId] : [],
     });
-    saveMilestonesLocal();
-    await saveToCentralData();
-
-    // Relinka as tasks já existentes (título = "<id> — <item>") pro Sprint certo
-    const rowById = {};
-    BACKLOG_IMPORT_DATA.forEach(r => { rowById[r.id] = r; });
-    const snap = await tasksCollection().get();
-    let relinked = 0;
-    for (const doc of snap.docs) {
-      const title = doc.data().title || '';
-      const rowId = title.split(' — ')[0].trim();
-      const row = rowById[rowId];
-      if (!row) continue;
-      const sprintId = sprintIdByFase[row.fase];
-      if (sprintId && doc.data().internalMilestoneId !== sprintId) {
-        await doc.ref.update({ internalMilestoneId: sprintId });
-        relinked++;
-      }
-    }
-
-    alert(`Hierarquia reconstruída e ${relinked} task(s) relinkada(s) ao Sprint certo.`);
-    render();
-  } catch(e) {
-    console.error('Erro ao reconstruir hierarquia do backlog TDA:', e);
-    alert('Erro ao reconstruir — veja o console.');
+    if (!taskId) continue;
+    // Corrige createdAt/completedAt pras datas reais da planilha — sem
+    // isso todas as 40 tasks apareceriam criadas/concluídas "hoje" no
+    // burn-up, perdendo o histórico real.
+    const patch = {};
+    if (row.inc) patch.createdAt = firebase.firestore.Timestamp.fromDate(parseD(row.inc));
+    if (row.status === 'Concluído' && row.conc) patch.completedAt = firebase.firestore.Timestamp.fromDate(parseD(row.conc));
+    if (Object.keys(patch).length) await tasksCollection().doc(taskId).update(patch);
+    imported++;
   }
-};
-/* Substitui só as tasks do backlog TDA pela planilha nova — ao contrário do
-   runEmmaReplace do EMMA Orchestrator, NÃO mexe em Fases/Milestones/Sprints:
-   eles já existem (criados pelo runBacklogImport original) e o pedido foi
-   explicitamente só trocar as tasks e status, mantendo a árvore como está.
-   Por isso essa função falha alto (sem criar nada) se a Fase/Milestone/Sprint
-   esperados não existirem — ela reaproveita, nunca recria essa estrutura. */
-window.runBacklogTasksReplace = async function() {
-  if (!db) { alert('Firestore não configurado.'); return; }
-  const idxProjCheck = projects.findIndex(p => p.id === activeProjectId);
-  if (idxProjCheck === -1) { alert('Nenhum projeto ativo.'); return; }
-  if (!confirm(`Isso vai APAGAR as tasks atuais do projeto ativo ("${getActiveProject()?.name}") e recriar as ${BACKLOG_IMPORT_DATA.length} da planilha nova. Fases/Milestones/Sprints NÃO são alterados. Essa ação não pode ser desfeita. Confirma?`)) return;
-  try {
-    const PERIOD_IMPORT_NAME = 'Período inicial';
-    const SPRINT_IMPORT_NAME = 'Backlog importado';
-    const faseNames = [...new Set(BACKLOG_IMPORT_DATA.map(r => r.fase))];
-    const sprintIdByFase = {};
-    for (const faseName of faseNames) {
-      const phase = phases.find(p => p.name === faseName);
-      const period = phase && periods.find(p => p.phaseId === phase.id && p.name === PERIOD_IMPORT_NAME);
-      const sprint = period && internalMilestones.find(m => m.periodId === period.id && m.name === SPRINT_IMPORT_NAME);
-      if (!sprint) {
-        alert(`Não encontrei a Fase/Milestone/Sprint esperados pra "${faseName}" (procurei por Fase="${faseName}" → Milestone="${PERIOD_IMPORT_NAME}" → Sprint="${SPRINT_IMPORT_NAME}"). Nada foi apagado — confirme se a hierarquia desse projeto está com esses nomes antes de tentar de novo.`);
-        return;
-      }
-      sprintIdByFase[faseName] = sprint.id;
-    }
 
-    // Apaga as tasks atuais (só tasks — a hierarquia acima fica intacta)
-    const snap = await tasksCollection().get();
-    for (const doc of snap.docs) await doc.ref.delete();
+  projects[idxProj] = { ...projects[idxProj], backlogImportedAt: new Date().toISOString() };
+  saveProjectsLocal();
+  return { imported, faseCount: faseNames.length, tagCount: catNames.length };
+}
 
-    // Garante 1 tag por categoria distinta (não mexe nas que já existem)
-    const catNames = [...new Set(BACKLOG_IMPORT_DATA.map(r => r.cat))];
-    const proj = getActiveProject();
-    const tags = [...(proj.tags || [])];
-    catNames.forEach(name => {
-      if (!tags.find(t => t.name === name)) {
-        tags.push({ id: 'tag_'+Date.now()+'_'+Math.random().toString(36).slice(2,7), name, color: TAG_COLOR_POOL[tags.length % TAG_COLOR_POOL.length] });
-      }
-    });
-    const idxProj = projects.findIndex(p => p.id === activeProjectId);
-    projects[idxProj] = { ...projects[idxProj], tags };
-    saveProjectsLocal();
-
-    // Recria as tasks
-    const cols = getProjectColumns();
-    const doneCol  = cols.find(c => c.isDoneColumn) || cols[cols.length-1];
-    const others   = cols.filter(c => c !== doneCol);
-    const todoCol  = others[0] || doneCol;
-    const doingCol = others[1] || todoCol;
-    const STATUS_TO_COLUMN = { 'Concluído': doneCol, 'Em andamento': doingCol, 'Pendente': todoCol };
-
-    let imported = 0;
-    for (const row of BACKLOG_IMPORT_DATA) {
-      const col = STATUS_TO_COLUMN[row.status] || todoCol;
-      const tagId = tags.find(t => t.name === row.cat)?.id;
-      const taskId = await createTask({
-        title: `${row.id} — ${row.item}`,
-        description: row.obs || '',
-        start: row.inc, end: row.conc,
-        points: row.pts || 1, priority: 'Média', impact: 'Médio',
-        columnId: col.id,
-        internalMilestoneId: sprintIdByFase[row.fase],
-        labels: tagId ? [tagId] : [],
-      });
-      if (!taskId) continue;
-      const patch = {};
-      if (row.inc) patch.createdAt = firebase.firestore.Timestamp.fromDate(parseD(row.inc));
-      if (row.status === 'Concluído' && row.conc) patch.completedAt = firebase.firestore.Timestamp.fromDate(parseD(row.conc));
-      if (Object.keys(patch).length) await tasksCollection().doc(taskId).update(patch);
-      imported++;
-    }
-
-    projects[idxProj] = { ...projects[idxProj], backlogImportedAt: new Date().toISOString() };
-    saveProjectsLocal();
-    alert(`Substituição concluída: ${imported} task(s) recriada(s). Fases/Milestones/Sprints não foram alterados.`);
-    renderBacklogImportButton();
-  } catch(e) {
-    console.error('Erro ao substituir tasks do backlog TDA:', e);
-    alert('Erro ao substituir — veja o console.');
-  }
-};
 window.runBacklogImport = async function() {
   if (!db) { alert('Firestore não configurado.'); return; }
   const idxProjCheck = projects.findIndex(p => p.id === activeProjectId);
   if (idxProjCheck === -1) { alert('Nenhum projeto ativo.'); return; }
   if (!confirm(`Importar as ${BACKLOG_IMPORT_DATA.length} tasks do backlog TDA pro projeto ativo ("${getActiveProject()?.name}")? Confirme que esse é o projeto certo antes de continuar.`)) return;
   try {
-    // 1) Garante 1 Fase por valor distinto de "fase" nos dados
-    const faseNames = [...new Set(BACKLOG_IMPORT_DATA.map(r => r.fase))];
-    faseNames.forEach(name => {
-      if (!phases.find(p => p.name === name)) {
-        phases.push({ id: 'phase_'+Date.now()+'_'+Math.random().toString(36).slice(2,7), name, color: MS_COLOR_POOL[phases.length % MS_COLOR_POOL.length], order: phases.length });
-      }
-    });
-    // 2) Garante 1 Milestone "importado" por Fase, e 1 Sprint vinculado a ele
-    //    (sem isso as tasks importadas não apareceriam na visão Macro)
-    const sprintIdByFase = {};
-    const PERIOD_IMPORT_NAME = 'Período inicial';
-    const SPRINT_IMPORT_NAME = 'Backlog importado';
-    faseNames.forEach(name => {
-      const phase = phases.find(p => p.name === name);
-      let period = periods.find(p => p.phaseId === phase.id && p.name === PERIOD_IMPORT_NAME);
-      if (!period) {
-        period = { id: 'period_'+Date.now()+'_'+Math.random().toString(36).slice(2,7), name: PERIOD_IMPORT_NAME, color: phase.color, start: null, end: null, phaseId: phase.id };
-        periods.push(period);
-      }
-      // Milestone (period) também precisa do próprio start/end — sem isso
-      // ele não aparece como faixa colorida no burn-up nem entra na busca
-      // do Milestone "atual" do Acompanhamento (mesmo bug já corrigido no
-      // import do EMMA Orchestrator).
-      const rowsInFase = BACKLOG_IMPORT_DATA.filter(r => r.fase === name);
-      const allDates = rowsInFase.flatMap(r => [r.inc, r.conc]).filter(Boolean).sort();
-      period.start = allDates[0] || period.start || fmt(TODAY);
-      period.end = allDates[allDates.length-1] || period.end || fmt(TODAY);
-      let sprint = internalMilestones.find(m => m.periodId === period.id && m.name === SPRINT_IMPORT_NAME);
-      if (!sprint) {
-        const dates = rowsInFase.map(r => r.inc).filter(Boolean).sort();
-        sprint = {
-          id: `ms_${Date.now()}_${Math.random().toString(36).slice(2,7)}`,
-          name: SPRINT_IMPORT_NAME, color: phase.color, periodId: period.id,
-          start: dates[0] || fmt(TODAY), end: dates[dates.length-1] || fmt(TODAY),
-          status: 'Andamento', history: '', issueIids: [],
-        };
-        internalMilestones.push(sprint);
-      }
-      sprintIdByFase[name] = sprint.id;
-    });
-    saveMilestonesLocal();
-    await saveToCentralData();
-
-    // 3) Garante 1 tag por categoria distinta
-    const catNames = [...new Set(BACKLOG_IMPORT_DATA.map(r => r.cat))];
-    const proj = getActiveProject();
-    const tags = [...(proj.tags || [])];
-    catNames.forEach(name => {
-      if (!tags.find(t => t.name === name)) {
-        tags.push({ id: 'tag_'+Date.now()+'_'+Math.random().toString(36).slice(2,7), name, color: TAG_COLOR_POOL[tags.length % TAG_COLOR_POOL.length] });
-      }
-    });
-    const idxProj = projects.findIndex(p => p.id === activeProjectId);
-    projects[idxProj] = { ...projects[idxProj], tags };
-    saveProjectsLocal();
-
-    // 4) Cria as tasks
-    const cols = getProjectColumns();
-    const doneCol  = cols.find(c => c.isDoneColumn) || cols[cols.length-1];
-    const others   = cols.filter(c => c !== doneCol);
-    const todoCol  = others[0] || doneCol;
-    const doingCol = others[1] || todoCol;
-    const STATUS_TO_COLUMN = { 'Concluído': doneCol, 'Em andamento': doingCol, 'Pendente': todoCol };
-
-    let imported = 0;
-    for (const row of BACKLOG_IMPORT_DATA) {
-      const col = STATUS_TO_COLUMN[row.status] || todoCol;
-      const tagId = tags.find(t => t.name === row.cat)?.id;
-      const taskId = await createTask({
-        title: `${row.id} — ${row.item}`,
-        description: row.obs || '',
-        start: row.inc, end: row.conc,
-        points: 1, priority: 'Média', impact: 'Médio',
-        columnId: col.id,
-        internalMilestoneId: sprintIdByFase[row.fase],
-        labels: tagId ? [tagId] : [],
-      });
-      if (!taskId) continue;
-      // Corrige createdAt/completedAt pras datas reais da planilha — sem
-      // isso todas as 40 tasks apareceriam criadas/concluídas "hoje" no
-      // burn-up, perdendo o histórico real.
-      const patch = {};
-      if (row.inc) patch.createdAt = firebase.firestore.Timestamp.fromDate(parseD(row.inc));
-      if (row.status === 'Concluído' && row.conc) patch.completedAt = firebase.firestore.Timestamp.fromDate(parseD(row.conc));
-      if (Object.keys(patch).length) await tasksCollection().doc(taskId).update(patch);
-      imported++;
-    }
-
-    projects[idxProj] = { ...projects[idxProj], backlogImportedAt: new Date().toISOString() };
-    saveProjectsLocal();
-    alert(`Import concluído: ${imported} task(s), ${faseNames.length} fase(s), ${catNames.length} tag(s).`);
+    const { imported, faseCount, tagCount } = await backlogImportCore();
+    alert(`Import concluído: ${imported} task(s), ${faseCount} fase(s), ${tagCount} tag(s).`);
     renderBacklogImportButton();
   } catch(e) {
     console.error('Erro no import do backlog:', e);
     alert('Erro no import — veja o console.');
+  }
+};
+
+/* Substituição completa: apaga as tasks e a hierarquia (Fases/Milestones/
+   Sprints) atuais do projeto ativo e reimporta do zero com o conteúdo mais
+   recente de BACKLOG_IMPORT_DATA — mesmo padrão do runEmmaReplace do EMMA
+   Orchestrator. Usado quando o projeto já tinha uma hierarquia com nomes
+   diferentes dos que esse import usa (ex.: "Fase - MVP01" em vez de "Fase
+   1"/"Fase 2") — nesse caso não dá pra só "reaproveitar", tem que recriar
+   do zero mesmo. Ação destrutiva e irreversível no Firestore. */
+window.runBacklogFullReplace = async function() {
+  if (!db) { alert('Firestore não configurado.'); return; }
+  const idxProjCheck = projects.findIndex(p => p.id === activeProjectId);
+  if (idxProjCheck === -1) { alert('Nenhum projeto ativo.'); return; }
+  if (!confirm(`Isso vai APAGAR as tasks E as Fases/Milestones/Sprints atuais do projeto ativo ("${getActiveProject()?.name}") e recriar tudo com a planilha nova (${BACKLOG_IMPORT_DATA.length} tasks). Essa ação não pode ser desfeita. Confirma?`)) return;
+  try {
+    const snap = await tasksCollection().get();
+    for (const doc of snap.docs) await doc.ref.delete();
+    phases = []; periods = []; internalMilestones = [];
+    saveMilestonesLocal();
+    await saveToCentralData();
+
+    const { imported, faseCount, tagCount } = await backlogImportCore();
+    alert(`Substituição concluída: ${imported} task(s) recriada(s), ${faseCount} fase(s), ${tagCount} tag(s).`);
+    renderBacklogImportButton();
+  } catch(e) {
+    console.error('Erro ao substituir backlog TDA:', e);
+    alert('Erro ao substituir — veja o console.');
   }
 };
 
