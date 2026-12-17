@@ -3072,10 +3072,10 @@ const milestoneBandsPlugin = {
       const w = Math.max(1, x1 - x0);
       ctx.fillStyle = b.period.color || '#2e6fcc';
       ctx.fillRect(x0, ribbonTop, w, MS_BAND_RIBBON_H);
-      // Nome do Milestone escrito direto na faixa — precisa aparecer também
+      // Nome da Fase escrito direto na faixa — precisa aparecer também
       // numa imagem estática exportada (PNG/relatório/OPR), onde não tem
       // hover pra mostrar o tooltip.
-      const label = b.period.name || '';
+      const label = b.faseName || '';
       if (label && w > 24) {
         ctx.save();
         ctx.beginPath();
@@ -3095,7 +3095,7 @@ function hideBurnupMsTooltip() {
   const el = document.getElementById('burnupMsTooltip');
   if (el) el.style.display = 'none';
 }
-function showBurnupMsTooltip(period, x, y) {
+function showBurnupMsTooltip(period, faseName, x, y) {
   const el = document.getElementById('burnupMsTooltip');
   const wrap = document.getElementById('burnupCanvas')?.parentElement;
   if (!el || !wrap) return;
@@ -3111,7 +3111,7 @@ function showBurnupMsTooltip(period, x, y) {
   el.innerHTML = `
     <div class="burnup-ms-tooltip-title">
       <span class="burnup-ms-tooltip-dot" style="background:${esc(period.color||'var(--blue)')}"></span>
-      ${esc(period.name)}
+      ${esc(faseName || period.name)}
     </div>
     <div class="burnup-ms-tooltip-dates">${fmtBR(period.start)} → ${fmtBR(period.end)}</div>
     ${taskRows}`;
@@ -3149,7 +3149,7 @@ function setupBurnupPan() {
     const idx = cfg.maxIdx > 0 ? ((mx - chartArea.left) / (chartArea.right - chartArea.left)) * cfg.maxIdx : 0;
     const band = cfg.bands.find(b => idx >= b.idxStart - 0.001 && idx <= b.idxEnd + 0.001);
     if (!band) { hideBurnupMsTooltip(); return; }
-    showBurnupMsTooltip(band.period, e.clientX, e.clientY);
+    showBurnupMsTooltip(band.period, band.faseName, e.clientX, e.clientY);
   });
   canvas.addEventListener('mouseleave', hideBurnupMsTooltip);
   canvas.addEventListener('mousedown', e => {
@@ -3209,7 +3209,11 @@ function renderBurnup() {
       const clampEnd   = Math.min(parseD(p.end), rangeT1);
       const idxStart = Math.max(0, (clampStart - seriesT0) / dayStepMs);
       const idxEnd   = Math.min(maxIdx, (clampEnd - seriesT0) / dayStepMs);
-      return { period: p, idxStart, idxEnd };
+      // O nome exibido na faixa é o da Fase, não o do Milestone — o
+      // Milestone é só um contêiner estrutural (ex.: "Execução") sem
+      // significado nenhum pra quem olha o gráfico; a Fase é o que é real.
+      const faseName = phases.find(ph => ph.id === p.phaseId)?.name || p.name;
+      return { period: p, faseName, idxStart, idxEnd };
     })
     .filter(b => b.idxEnd >= b.idxStart) : [];
 
