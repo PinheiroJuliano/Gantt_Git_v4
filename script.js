@@ -3638,6 +3638,12 @@ async function backlogImportCore() {
   const todoCol  = others[0] || doneCol;
   const doingCol = others[1] || todoCol;
   const STATUS_TO_COLUMN = { 'Concluído': doneCol, 'Em andamento': doingCol, 'Pendente': todoCol };
+  // O createTask sem "status" cai no default 'Andamento' pra qualquer task
+  // (independente da coluna) — sem esse mapeamento, nenhuma task concluída
+  // aparecia como "Concluída" de verdade, só visualmente na coluna certa do
+  // Kanban. Isso é o que fazia a exportação (que filtra por status, não por
+  // coluna) nunca achar nenhuma task concluída no período.
+  const STATUS_TO_FIELD = { 'Concluído': 'Concluída', 'Em andamento': 'Andamento', 'Pendente': 'Não iniciada' };
 
   let imported = 0;
   for (const row of BACKLOG_IMPORT_DATA) {
@@ -3648,6 +3654,8 @@ async function backlogImportCore() {
       description: row.obs || '',
       start: row.inc, end: row.conc,
       points: row.pts || 1, priority: 'Média', impact: 'Médio',
+      status: STATUS_TO_FIELD[row.status] || 'Não iniciada',
+      pct: row.status === 'Concluído' ? 100 : 0,
       columnId: col.id,
       internalMilestoneId: sprintIdByFase[row.fase],
       labels: tagId ? [tagId] : [],
