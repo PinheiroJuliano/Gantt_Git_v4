@@ -3242,7 +3242,7 @@ function renderBurnup() {
       },
       plugins: {
         milestoneBands: { bands: milestoneBands, maxIdx },
-        legend: { labels: { color: textColor, font: { size: 14, weight: 'bold' } } },
+        legend: { position: 'bottom', align: 'start', labels: { color: textColor, font: { size: 14, weight: 'bold' } } },
         tooltip: {
           titleFont: { size: 13, weight: 'bold' },
           bodyFont: { size: 13, weight: 'bold' },
