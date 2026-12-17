@@ -3029,7 +3029,17 @@ function pixelForIdx(chartArea, idx, maxIdx) {
   if (!maxIdx || maxIdx <= 0) return chartArea.left;
   return chartArea.left + (idx / maxIdx) * (chartArea.right - chartArea.left);
 }
-const MS_BAND_RIBBON_H = 8; // altura (px) da faixa sólida no topo do chart, área de hover
+const MS_BAND_RIBBON_H = 22; // altura (px) da faixa sólida no topo do chart — grande o bastante pro nome do Milestone caber como texto
+/* Preto ou branco conforme o brilho da cor de fundo (luminância relativa),
+   pra garantir contraste do nome do Milestone escrito dentro da faixa. */
+function readableTextColor(hex) {
+  const m = /^#([0-9a-f]{6})$/i.exec(hex || '');
+  if (!m) return '#fff';
+  const n = parseInt(m[1], 16);
+  const r = (n>>16)&255, g = (n>>8)&255, b = n&255;
+  const luminance = (0.299*r + 0.587*g + 0.114*b) / 255;
+  return luminance > 0.6 ? '#1a1a1a' : '#ffffff';
+}
 const milestoneBandsPlugin = {
   id: 'milestoneBands',
   beforeDraw(chart) {
@@ -3040,7 +3050,7 @@ const milestoneBandsPlugin = {
     cfg.bands.forEach(b => {
       const x0 = pixelForIdx(chartArea, b.idxStart, cfg.maxIdx);
       const x1 = pixelForIdx(chartArea, b.idxEnd, cfg.maxIdx);
-      ctx.fillStyle = hexToRgba(b.period.color, 0.12);
+      ctx.fillStyle = hexToRgba(b.period.color, 0.16);
       ctx.fillRect(x0, chartArea.top, Math.max(1, x1 - x0), chartArea.bottom - chartArea.top);
     });
     ctx.restore();
@@ -3053,8 +3063,24 @@ const milestoneBandsPlugin = {
     cfg.bands.forEach(b => {
       const x0 = pixelForIdx(chartArea, b.idxStart, cfg.maxIdx);
       const x1 = pixelForIdx(chartArea, b.idxEnd, cfg.maxIdx);
+      const w = Math.max(1, x1 - x0);
       ctx.fillStyle = b.period.color || '#2e6fcc';
-      ctx.fillRect(x0, chartArea.top - MS_BAND_RIBBON_H, Math.max(1, x1 - x0), MS_BAND_RIBBON_H);
+      ctx.fillRect(x0, chartArea.top - MS_BAND_RIBBON_H, w, MS_BAND_RIBBON_H);
+      // Nome do Milestone escrito direto na faixa — precisa aparecer também
+      // numa imagem estática exportada (PNG/relatório/OPR), onde não tem
+      // hover pra mostrar o tooltip.
+      const label = b.period.name || '';
+      if (label && w > 24) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(x0, chartArea.top - MS_BAND_RIBBON_H, w, MS_BAND_RIBBON_H);
+        ctx.clip();
+        ctx.font = 'bold 12px Arial, sans-serif';
+        ctx.fillStyle = readableTextColor(b.period.color);
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, x0 + 6, chartArea.top - MS_BAND_RIBBON_H/2 + 1);
+        ctx.restore();
+      }
     });
     ctx.restore();
   },
@@ -3184,8 +3210,10 @@ function renderBurnup() {
   const cs = getComputedStyle(document.documentElement);
   const blue = cs.getPropertyValue('--blue').trim() || '#2e6fcc';
   const green = cs.getPropertyValue('--green').trim() || '#3a7d1e';
+  const textColor = cs.getPropertyValue('--text').trim() || '#1c1b18';
 
   const gridColor = cs.getPropertyValue('--border2').trim() || 'rgba(128,128,128,0.2)';
+  const axisFont = { size: 13, weight: 'bold' };
   if (burnupChartInstance) burnupChartInstance.destroy();
   hideBurnupMsTooltip();
   burnupChartInstance = new Chart(canvas.getContext('2d'), {
@@ -3194,20 +3222,24 @@ function renderBurnup() {
     data: {
       labels,
       datasets: [
-        { label: 'Escopo (pts)', data: scopeData, borderColor: blue, backgroundColor: blue, tension: 0.15, pointRadius: 2, pointHoverRadius: 6 },
-        { label: 'Concluído (pts)', data: doneData, borderColor: green, backgroundColor: green, tension: 0.15, pointRadius: 2, pointHoverRadius: 6 },
+        { label: 'Escopo (pts)', data: scopeData, borderColor: blue, backgroundColor: blue, borderWidth: 2.5, tension: 0.15, pointRadius: 2, pointHoverRadius: 6 },
+        { label: 'Concluído (pts)', data: doneData, borderColor: green, backgroundColor: green, borderWidth: 2.5, tension: 0.15, pointRadius: 2, pointHoverRadius: 6 },
       ],
     },
     options: {
       responsive: true, maintainAspectRatio: false,
       layout: { padding: { top: MS_BAND_RIBBON_H } },
+      color: textColor,
       scales: {
-        x: { grid: { display: true, color: gridColor } },
-        y: { beginAtZero: true, grid: { display: true, color: gridColor } },
+        x: { grid: { display: true, color: gridColor }, ticks: { color: textColor, font: axisFont } },
+        y: { beginAtZero: true, grid: { display: true, color: gridColor }, ticks: { color: textColor, font: axisFont } },
       },
       plugins: {
         milestoneBands: { bands: milestoneBands, maxIdx },
+        legend: { labels: { color: textColor, font: { size: 14, weight: 'bold' } } },
         tooltip: {
+          titleFont: { size: 13, weight: 'bold' },
+          bodyFont: { size: 13, weight: 'bold' },
           callbacks: {
             title: (items) => {
               const i = items[0]?.dataIndex; if (i==null) return '';
