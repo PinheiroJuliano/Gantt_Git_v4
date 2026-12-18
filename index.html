@@ -107,6 +107,7 @@
         <label class="toolbar-label">Burn-up</label>
         <input type="date" id="burnupFrom" title="Data inicial" onchange="renderBurnup()" />
         <input type="date" id="burnupTo" title="Data final" onchange="renderBurnup()" />
+        <select id="burnupCompareSelect" onchange="onBurnupCompareChange()" title="Comparar com outro projeto"></select>
         <button class="btn" onclick="setBurnupRange(1)">Último mês</button>
         <button class="btn" onclick="setBurnupRange(3)">Últimos 3 meses</button>
         <button class="btn" onclick="setBurnupRange(6)">Último semestre</button>
@@ -837,7 +838,7 @@
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore-compat.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
     <script src="https://cdn.jsdelivr.net/npm/pptxgenjs@4.0.1/dist/pptxgen.bundle.js"></script>
-    <script src="script.js?v=20261218-tda12"></script>
+    <script src="script.js?v=20261218-compare1"></script>
 </body>
 
 </html>

@@ -871,6 +871,9 @@ async function switchProject(projectId) {
 
   activeProjectId = projectId;
   saveProjectsLocal();
+  // Zera a comparação do burn-up — não faz sentido comparar o projeto novo
+  // contra uma seleção/estado que era do projeto anterior.
+  compareProjectId = null; compareIssues = [];
 
   // Carrega estado do novo projeto
   loadMilestonesLocal();
@@ -947,6 +950,7 @@ window.switchView = function(view) {
     burnupWrap.style.display=''; if (burnupTb) burnupTb.style.display='';
     acompWrap.style.display='';
     fabAcomp.classList.add('active');
+    renderBurnupCompareSelect();
     renderBurnup();
     renderAcompanhamentoGantt();
   } else if (view === 'tasks') {
@@ -3176,6 +3180,36 @@ function setupBurnupPan() {
   });
 }
 
+/* ─── COMPARAÇÃO COM OUTRO PROJETO (2 linhas extras sobrepostas no burn-up) ─── */
+let compareProjectId = null;
+let compareIssues = [];
+function renderBurnupCompareSelect() {
+  const sel = document.getElementById('burnupCompareSelect');
+  if (!sel) return;
+  const others = projects.filter(p => p.id !== activeProjectId && !p.archived);
+  sel.innerHTML = '<option value="">— Comparar com —</option>' +
+    others.map(p => `<option value="${escAttr(p.id)}" ${p.id===compareProjectId?'selected':''}>${esc(p.name)}</option>`).join('');
+  if (compareProjectId && !others.find(p => p.id === compareProjectId)) {
+    compareProjectId = null; compareIssues = []; sel.value = '';
+  }
+}
+async function fetchProjectIssues(projId) {
+  if (!db || !projId) return [];
+  try {
+    const snap = await db.collection('gantt').doc(`project_${projId}`).collection('tasks').get();
+    return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  } catch(e) {
+    console.error('Erro ao buscar tasks do projeto de comparação:', e);
+    return [];
+  }
+}
+window.onBurnupCompareChange = async function() {
+  const sel = document.getElementById('burnupCompareSelect');
+  compareProjectId = sel?.value || null;
+  compareIssues = compareProjectId ? await fetchProjectIssues(compareProjectId) : [];
+  renderBurnup();
+};
+
 function renderBurnup() {
   const canvas = document.getElementById('burnupCanvas');
   if (!canvas || typeof Chart === 'undefined') return;
@@ -3194,6 +3228,12 @@ function renderBurnup() {
   const labels = series.map(p => p.date.toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit'}));
   const scopeData = series.map(p => p.scope);
   const doneData  = series.map(p => p.done);
+  // Projeto de comparação (opcional) — mesmas datas, série calculada à
+  // parte sobre as tasks do outro projeto, 2 linhas extras no mesmo chart.
+  const compareName = compareProjectId ? (projects.find(p => p.id === compareProjectId)?.name || 'Outro projeto') : null;
+  const compareSeries = compareProjectId ? computeBurnupSeries(compareIssues, from, to) : null;
+  const compareScopeData = compareSeries ? compareSeries.map(p => p.scope) : null;
+  const compareDoneData  = compareSeries ? compareSeries.map(p => p.done) : null;
 
   // Bandas de Milestone (layer colorida + ribbon de hover) — item pedido
   // explicitamente pelo usuário: identificar visualmente qual Milestone
@@ -3220,22 +3260,29 @@ function renderBurnup() {
   const cs = getComputedStyle(document.documentElement);
   const blue = cs.getPropertyValue('--blue').trim() || '#2e6fcc';
   const green = cs.getPropertyValue('--green').trim() || '#3a7d1e';
+  const amber = cs.getPropertyValue('--amber').trim() || '#d68a00';
+  const red = cs.getPropertyValue('--red').trim() || '#cc3333';
   const textColor = cs.getPropertyValue('--text').trim() || '#1c1b18';
 
   const gridColor = cs.getPropertyValue('--border2').trim() || 'rgba(128,128,128,0.2)';
   const axisFont = { size: 13, weight: 'bold' };
+  const projName = getActiveProject()?.name || 'Projeto';
+  const datasets = [
+    { label: `Escopo — ${projName} (pts)`, data: scopeData, borderColor: blue, backgroundColor: blue, borderWidth: 2.5, tension: 0.15, pointRadius: 2, pointHoverRadius: 6 },
+    { label: `Concluído — ${projName} (pts)`, data: doneData, borderColor: green, backgroundColor: green, borderWidth: 2.5, tension: 0.15, pointRadius: 2, pointHoverRadius: 6 },
+  ];
+  if (compareSeries) {
+    datasets.push(
+      { label: `Escopo — ${compareName} (pts)`, data: compareScopeData, borderColor: amber, backgroundColor: amber, borderWidth: 2.5, borderDash: [6,4], tension: 0.15, pointRadius: 2, pointHoverRadius: 6 },
+      { label: `Concluído — ${compareName} (pts)`, data: compareDoneData, borderColor: red, backgroundColor: red, borderWidth: 2.5, borderDash: [6,4], tension: 0.15, pointRadius: 2, pointHoverRadius: 6 },
+    );
+  }
   if (burnupChartInstance) burnupChartInstance.destroy();
   hideBurnupMsTooltip();
   burnupChartInstance = new Chart(canvas.getContext('2d'), {
     type: 'line',
     plugins: [milestoneBandsPlugin],
-    data: {
-      labels,
-      datasets: [
-        { label: 'Escopo (pts)', data: scopeData, borderColor: blue, backgroundColor: blue, borderWidth: 2.5, tension: 0.15, pointRadius: 2, pointHoverRadius: 6 },
-        { label: 'Concluído (pts)', data: doneData, borderColor: green, backgroundColor: green, borderWidth: 2.5, tension: 0.15, pointRadius: 2, pointHoverRadius: 6 },
-      ],
-    },
+    data: { labels, datasets },
     options: {
       responsive: true, maintainAspectRatio: false,
       layout: { padding: { top: MS_BAND_RIBBON_H } },
